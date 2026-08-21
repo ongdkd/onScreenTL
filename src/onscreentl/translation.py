@@ -18,6 +18,11 @@ LANGUAGE_CODES = {
     "chinese_cht": ("zh-TW", "ZH"),
 }
 
+TARGET_LANGUAGE_CODES = {
+    "en": ("en", "EN"),
+    "th": ("th", "TH"),
+}
+
 
 class TranslationError(RuntimeError):
     pass
@@ -60,10 +65,14 @@ class Translator:
         provider: str,
         source_language: str,
         deepl_api_key: str = "",
+        target_language: str = "en",
         cache: TranslationCache | None = None,
     ) -> None:
         self.provider = provider
         self.source_language = source_language
+        self.target_language = (
+            target_language if target_language in TARGET_LANGUAGE_CODES else "en"
+        )
         self.deepl_api_key = deepl_api_key.strip()
         self.cache = cache or TranslationCache()
 
@@ -72,7 +81,9 @@ class Translator:
         if not text:
             return ""
         key = hashlib.sha256(
-            f"{self.provider}\0{self.source_language}\0{text}".encode("utf-8")
+            f"{self.provider}\0{self.source_language}\0{self.target_language}\0{text}".encode(
+                "utf-8"
+            )
         ).hexdigest()
         cached = self.cache.get(key)
         if cached is not None:
@@ -88,11 +99,12 @@ class Translator:
 
     def _translate_google(self, text: str) -> str:
         source_code = LANGUAGE_CODES[self.source_language][0]
+        target_code = TARGET_LANGUAGE_CODES[self.target_language][0]
         query = urllib.parse.urlencode(
             {
                 "client": "gtx",
                 "sl": source_code,
-                "tl": "en",
+                "tl": target_code,
                 "dt": "t",
                 "q": text,
             }
@@ -111,8 +123,9 @@ class Translator:
         if not self.deepl_api_key:
             raise TranslationError("Enter a DeepL API key in Settings.")
         source_code = LANGUAGE_CODES[self.source_language][1]
+        target_code = TARGET_LANGUAGE_CODES[self.target_language][1]
         body = urllib.parse.urlencode(
-            {"text": text, "source_lang": source_code, "target_lang": "EN"}
+            {"text": text, "source_lang": source_code, "target_lang": target_code}
         ).encode("utf-8")
         request = urllib.request.Request(
             "https://api-free.deepl.com/v2/translate",

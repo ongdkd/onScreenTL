@@ -67,7 +67,7 @@ class OverlayLine:
 @dataclass(frozen=True, slots=True)
 class TranslationZone:
     region: CaptureRegion
-    mode: str = "dialogue"
+    mode: str = "auto"
     name: str = "Translation area"
     enabled: bool = True
 
@@ -86,9 +86,9 @@ class TranslationZone:
         region = CaptureRegion.from_dict(value.get("region"))
         if region is None:
             return None
-        mode = str(value.get("mode", "dialogue"))
-        if mode not in {"dialogue", "ui"}:
-            mode = "dialogue"
+        mode = str(value.get("mode", "auto"))
+        if mode not in {"auto", "dialogue", "ui", "paragraph"}:
+            mode = "auto"
         enabled_value = value.get("enabled", True)
         enabled = enabled_value if isinstance(enabled_value, bool) else True
         return cls(region, mode, str(value.get("name", "Translation area")), enabled)

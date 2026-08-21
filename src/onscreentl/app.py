@@ -53,13 +53,9 @@ QPushButton:hover { background: #334155; }
 QPushButton:disabled { color: #64748b; background: #172033; border-color: #243047; }
 QPushButton#primary { background: #2563eb; border-color: #3b82f6; color: white; font-weight: 600; }
 QPushButton#primary:hover { background: #1d4ed8; }
-QPushButton#modeToggle {
-    background: #17243a; border: 1px solid #3b82f6; border-radius: 10px;
-    color: #bfdbfe; padding: 5px 10px; font-size: 9pt; font-weight: 600;
-}
-QPushButton#modeToggle:hover { background: #1e3352; }
-QPushButton#modeToggle:checked {
-    background: #123a36; border-color: #2dd4bf; color: #99f6e4;
+QComboBox#modeChoice {
+    background: #17243a; border-color: #3b82f6; color: #bfdbfe;
+    padding: 5px 8px; font-size: 9pt; font-weight: 600;
 }
 """
 

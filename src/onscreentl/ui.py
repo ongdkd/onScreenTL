@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QHeaderView,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QMainWindow,
@@ -38,6 +39,18 @@ LANGUAGES = (
     ("Japanese", "japan"),
     ("Chinese (Simplified)", "ch"),
     ("Chinese (Traditional)", "chinese_cht"),
+)
+
+TARGET_LANGUAGES = (
+    ("English", "en"),
+    ("Thai", "th"),
+)
+
+MODE_CHOICES = (
+    ("Auto", "auto"),
+    ("Dialogue", "dialogue"),
+    ("Menu / UI", "ui"),
+    ("Paragraph / Chat", "paragraph"),
 )
 
 
@@ -150,6 +163,285 @@ class RegionSelector(QWidget):
         if self._origin is None or self._current is None:
             return QRect()
         return QRect(self._origin, self._current).normalized().intersected(self.rect())
+
+
+def capture_region_from_display_rect(display_rect: QRect) -> CaptureRegion | None:
+    """Convert a global Qt rectangle to capture pixels on its best matching display."""
+
+    screens = list(QGuiApplication.screens())
+    if not screens or display_rect.isEmpty():
+        return None
+    screen = QGuiApplication.screenAt(display_rect.center())
+    if screen is None:
+        screen = max(
+            screens,
+            key=lambda candidate: (
+                candidate.geometry().intersected(display_rect).width()
+                * candidate.geometry().intersected(display_rect).height()
+            ),
+        )
+    screen_geometry = screen.geometry()
+    width = min(display_rect.width(), screen_geometry.width())
+    height = min(display_rect.height(), screen_geometry.height())
+    left = max(
+        screen_geometry.left(),
+        min(display_rect.left(), screen_geometry.right() - width + 1),
+    )
+    top = max(
+        screen_geometry.top(),
+        min(display_rect.top(), screen_geometry.bottom() - height + 1),
+    )
+    ratio = screen.devicePixelRatio()
+    local_left = left - screen_geometry.left()
+    local_top = top - screen_geometry.top()
+    try:
+        monitor_index = screens.index(screen)
+    except ValueError:
+        monitor_index = 0
+    return CaptureRegion(
+        display_x=left,
+        display_y=top,
+        display_width=width,
+        display_height=height,
+        capture_left=round(local_left * ratio),
+        capture_top=round(local_top * ratio),
+        capture_right=round((local_left + width) * ratio),
+        capture_bottom=round((local_top + height) * ratio),
+        monitor_index=monitor_index,
+    )
+
+
+class AreaEditor(QWidget):
+    """Persistent stopped-mode editor for one capture area."""
+
+    save_requested = Signal(int, object)
+    remove_requested = Signal(int)
+    selected = Signal(int)
+
+    _EDGE = 8
+    _MINIMUM_WIDTH = 72
+    _MINIMUM_HEIGHT = 44
+
+    def __init__(self, index: int, zone: TranslationZone) -> None:
+        super().__init__()
+        self.index = index
+        self._zone = zone
+        self._saved_geometry = self._region_geometry(zone.region)
+        self._press_global: QPoint | None = None
+        self._press_geometry = QRect()
+        self._resize_edges = (False, False, False, False)
+        self._moving = False
+        self._dirty = False
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setMouseTracking(True)
+
+        self.save_button = QPushButton("Save", self)
+        self.undo_button = QPushButton("Undo", self)
+        self.remove_button = QPushButton("Remove", self)
+        for button in (self.save_button, self.undo_button, self.remove_button):
+            button.setFixedHeight(24)
+            button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            button.setStyleSheet(
+                "QPushButton { background: rgba(3, 8, 18, 220); color: white; "
+                "border: 1px solid rgba(148, 163, 184, 180); border-radius: 4px; "
+                "padding: 1px 5px; font-size: 9px; } "
+                "QPushButton:hover { border-color: #60a5fa; } "
+                "QPushButton:disabled { color: #64748b; border-color: #334155; }"
+            )
+        self.save_button.setToolTip("Save this area's position and size")
+        self.undo_button.setToolTip("Undo unsaved movement or resizing")
+        self.remove_button.setToolTip("Remove this translation area")
+        self.save_button.clicked.connect(self._save_clicked)
+        self.undo_button.clicked.connect(self._undo_clicked)
+        self.remove_button.clicked.connect(
+            lambda: self.remove_requested.emit(self.index)
+        )
+        self.setGeometry(self._saved_geometry)
+        self._layout_buttons()
+        self._update_dirty_state()
+
+    @staticmethod
+    def _region_geometry(region: CaptureRegion) -> QRect:
+        return QRect(
+            region.display_x,
+            region.display_y,
+            region.display_width,
+            region.display_height,
+        )
+
+    @property
+    def is_dirty(self) -> bool:
+        return self._dirty
+
+    def commit(self, zone: TranslationZone) -> None:
+        self._zone = zone
+        self._saved_geometry = self._region_geometry(zone.region)
+        if self.geometry() != self._saved_geometry:
+            self.setGeometry(self._saved_geometry)
+        self._update_dirty_state()
+        self.update()
+
+    def _save_clicked(self) -> None:
+        self.save_requested.emit(self.index, QRect(self.geometry()))
+
+    def _undo_clicked(self) -> None:
+        self.setGeometry(self._saved_geometry)
+        self._update_dirty_state()
+
+    def _layout_buttons(self) -> None:
+        compact = self.width() < 205
+        if compact:
+            labels = (
+                (self.save_button, "✓", "Save"),
+                (self.undo_button, "↶", "Undo"),
+                (self.remove_button, "×", "Remove"),
+            )
+            widths = (18, 18, 18)
+        else:
+            labels = (
+                (self.save_button, "Save", "Save"),
+                (self.undo_button, "Undo", "Undo"),
+                (self.remove_button, "Remove", "Remove"),
+            )
+            widths = (46, 46, 58)
+        left = 7
+        for (button, text, accessible_name), width in zip(labels, widths):
+            button.setText(text)
+            button.setAccessibleName(accessible_name)
+            button.setGeometry(left, 6, width, 24)
+            left += width + 4
+
+    def _update_dirty_state(self) -> None:
+        self._dirty = self.geometry() != self._saved_geometry
+        self.save_button.setEnabled(self._dirty)
+        self.undo_button.setEnabled(self._dirty)
+        self.update()
+
+    def moveEvent(self, event: object) -> None:
+        super().moveEvent(event)  # type: ignore[arg-type]
+        self._update_dirty_state()
+
+    def resizeEvent(self, event: object) -> None:
+        super().resizeEvent(event)  # type: ignore[arg-type]
+        self._layout_buttons()
+        self._update_dirty_state()
+
+    def mousePressEvent(self, event: object) -> None:
+        if event.button() != Qt.MouseButton.LeftButton:  # type: ignore[attr-defined]
+            return
+        self.selected.emit(self.index)
+        self._press_global = event.globalPosition().toPoint()  # type: ignore[attr-defined]
+        self._press_geometry = QRect(self.geometry())
+        self._resize_edges = self._edges_at(event.position().toPoint())  # type: ignore[attr-defined]
+        self._moving = not any(self._resize_edges)
+        self.raise_()
+
+    def mouseMoveEvent(self, event: object) -> None:
+        position = event.position().toPoint()  # type: ignore[attr-defined]
+        if self._press_global is None:
+            self._set_hover_cursor(position)
+            return
+        delta = event.globalPosition().toPoint() - self._press_global  # type: ignore[attr-defined]
+        if self._moving:
+            rectangle = QRect(self._press_geometry)
+            rectangle.moveTopLeft(rectangle.topLeft() + delta)
+        else:
+            rectangle = self._resized_geometry(delta)
+        self.setGeometry(rectangle)
+
+    def mouseReleaseEvent(self, event: object) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:  # type: ignore[attr-defined]
+            self._press_global = None
+            self._moving = False
+            self._resize_edges = (False, False, False, False)
+            self._update_dirty_state()
+            self._set_hover_cursor(event.position().toPoint())  # type: ignore[attr-defined]
+
+    def leaveEvent(self, event: object) -> None:
+        if self._press_global is None:
+            self.unsetCursor()
+        super().leaveEvent(event)  # type: ignore[arg-type]
+
+    def _edges_at(self, position: QPoint) -> tuple[bool, bool, bool, bool]:
+        return (
+            position.x() <= self._EDGE,
+            position.x() >= self.width() - self._EDGE - 1,
+            position.y() <= self._EDGE,
+            position.y() >= self.height() - self._EDGE - 1,
+        )
+
+    def _set_hover_cursor(self, position: QPoint) -> None:
+        left, right, top, bottom = self._edges_at(position)
+        if (left and top) or (right and bottom):
+            cursor = Qt.CursorShape.SizeFDiagCursor
+        elif (right and top) or (left and bottom):
+            cursor = Qt.CursorShape.SizeBDiagCursor
+        elif left or right:
+            cursor = Qt.CursorShape.SizeHorCursor
+        elif top or bottom:
+            cursor = Qt.CursorShape.SizeVerCursor
+        else:
+            cursor = Qt.CursorShape.SizeAllCursor
+        self.setCursor(cursor)
+
+    def _resized_geometry(self, delta: QPoint) -> QRect:
+        left_edge, right_edge, top_edge, bottom_edge = self._resize_edges
+        rectangle = QRect(self._press_geometry)
+        left = rectangle.left() + (delta.x() if left_edge else 0)
+        right = rectangle.right() + (delta.x() if right_edge else 0)
+        top = rectangle.top() + (delta.y() if top_edge else 0)
+        bottom = rectangle.bottom() + (delta.y() if bottom_edge else 0)
+        if left_edge and right - left + 1 < self._MINIMUM_WIDTH:
+            left = right - self._MINIMUM_WIDTH + 1
+        if right_edge and right - left + 1 < self._MINIMUM_WIDTH:
+            right = left + self._MINIMUM_WIDTH - 1
+        if top_edge and bottom - top + 1 < self._MINIMUM_HEIGHT:
+            top = bottom - self._MINIMUM_HEIGHT + 1
+        if bottom_edge and bottom - top + 1 < self._MINIMUM_HEIGHT:
+            bottom = top + self._MINIMUM_HEIGHT - 1
+        return QRect(QPoint(left, top), QPoint(right, bottom))
+
+    def paintEvent(self, event: object) -> None:
+        del event
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        border = QColor("#f59e0b") if self._dirty else QColor("#60a5fa")
+        if not self._zone.enabled:
+            border = QColor("#64748b")
+        painter.fillRect(self.rect(), QColor(border.red(), border.green(), border.blue(), 22))
+        pen = QPen(border, 2, Qt.PenStyle.DashLine)
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRect(self.rect().adjusted(2, 2, -3, -3))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(border)
+        for point in (
+            QPoint(3, 3),
+            QPoint(self.width() - 4, 3),
+            QPoint(3, self.height() - 4),
+            QPoint(self.width() - 4, self.height() - 4),
+        ):
+            painter.drawRect(QRect(point.x() - 2, point.y() - 2, 5, 5))
+        if self.height() >= 58:
+            label = (
+                f"{self._zone.name}  •  {self.width()} × {self.height()}"
+                + ("  •  Unsaved" if self._dirty else "")
+            )
+            label_rect = QRect(7, self.height() - 25, max(1, self.width() - 14), 19)
+            painter.setBrush(QColor(3, 8, 18, 210))
+            painter.drawRoundedRect(label_rect, 4, 4)
+            painter.setPen(QColor("white"))
+            painter.setFont(QFont("Segoe UI", 8, QFont.Weight.DemiBold))
+            painter.drawText(
+                label_rect.adjusted(5, 0, -5, 0),
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                label,
+            )
 
 
 @dataclass(slots=True)
@@ -474,7 +766,7 @@ class SettingsDialog(QDialog):
         title.setObjectName("dialogTitle")
         layout.addWidget(title)
         description = QLabel(
-            "Tune recognition speed and choose how translated text is delivered."
+            "Tune recognition for this preset and choose how translated text is delivered."
         )
         description.setObjectName("muted")
         description.setWordWrap(True)
@@ -501,36 +793,49 @@ class SettingsDialog(QDialog):
         self.interval_spin.setRange(150, 5000)
         self.interval_spin.setSingleStep(50)
         self.interval_spin.setSuffix(" ms")
-        opacity_widget = QWidget()
-        opacity_layout = QHBoxLayout(opacity_widget)
-        opacity_layout.setContentsMargins(0, 0, 0, 0)
-        opacity_layout.setSpacing(10)
-        self.opacity_slider = QSlider(Qt.Orientation.Horizontal)
-        self.opacity_slider.setRange(0, 80)
-        self.opacity_slider.setSingleStep(1)
-        self.opacity_slider.setPageStep(5)
-        self.opacity_slider.setValue(config.overlay_background_opacity)
-        self.opacity_value_label = QLabel(f"{self.opacity_slider.value()}%")
-        self.opacity_value_label.setObjectName("opacityValue")
-        self.opacity_value_label.setMinimumWidth(38)
-        self.opacity_value_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        opacity_layout.addWidget(self.opacity_slider, 1)
-        opacity_layout.addWidget(self.opacity_value_label)
+        self.ui_interval_spin = QSpinBox()
+        self.ui_interval_spin.setRange(150, 5000)
+        self.ui_interval_spin.setSingleStep(50)
+        self.ui_interval_spin.setSuffix(" ms")
+        grouping_widget = QWidget()
+        grouping_layout = QHBoxLayout(grouping_widget)
+        grouping_layout.setContentsMargins(0, 0, 0, 0)
+        grouping_layout.setSpacing(10)
+        self.grouping_slider = QSlider(Qt.Orientation.Horizontal)
+        self.grouping_slider.setRange(0, 100)
+        self.grouping_slider.setSingleStep(5)
+        self.grouping_slider.setPageStep(10)
+        self.grouping_slider.setValue(config.grouping_distance)
+        self.grouping_slider.setToolTip(
+            "Tight creates more boxes; Loose combines lines across larger gaps"
+        )
+        self.grouping_value_label = QLabel(self._grouping_label(config.grouping_distance))
+        self.grouping_value_label.setObjectName("opacityValue")
+        self.grouping_value_label.setMinimumWidth(78)
+        self.grouping_value_label.setAlignment(
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+        )
+        grouping_layout.addWidget(self.grouping_slider, 1)
+        grouping_layout.addWidget(self.grouping_value_label)
 
         self._select_data(self.speed_combo, config.ocr_profile)
         self._select_data(self.translator_combo, config.translator)
         self.api_key_edit.setText(config.deepl_api_key)
         self.interval_spin.setValue(config.scan_interval_ms)
-        form.addRow("OCR quality", self.speed_combo)
+        self.ui_interval_spin.setValue(config.ui_scan_interval_ms)
+        form.addRow("OCR quality (this preset)", self.speed_combo)
         form.addRow("Translator", self.translator_combo)
         form.addRow("DeepL key", self.api_key_edit)
-        form.addRow("Scan interval", self.interval_spin)
-        form.addRow("Overlay background", opacity_widget)
+        form.addRow("Dialogue scan", self.interval_spin)
+        form.addRow("Menu / UI scan", self.ui_interval_spin)
+        form.addRow("Grouping distance", grouping_widget)
         layout.addWidget(card)
 
         note = QLabel(
-            "Fast is recommended during gameplay. DeepL requires an API key; "
-            "Google is keyless but may be rate-limited."
+            "OCR quality is remembered separately for each preset. Fast is recommended "
+            "during gameplay. DeepL requires an API key; "
+            "Google is keyless but may be rate-limited. Grouping distance affects "
+            "Auto and Paragraph / Chat modes."
         )
         note.setObjectName("muted")
         note.setWordWrap(True)
@@ -544,8 +849,10 @@ class SettingsDialog(QDialog):
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
         self.translator_combo.currentIndexChanged.connect(self._provider_changed)
-        self.opacity_slider.valueChanged.connect(
-            lambda value: self.opacity_value_label.setText(f"{value}%")
+        self.grouping_slider.valueChanged.connect(
+            lambda value: self.grouping_value_label.setText(
+                self._grouping_label(value)
+            )
         )
         self._provider_changed()
 
@@ -554,10 +861,19 @@ class SettingsDialog(QDialog):
         config.translator = str(self.translator_combo.currentData() or "google")
         config.deepl_api_key = self.api_key_edit.text().strip()
         config.scan_interval_ms = self.interval_spin.value()
-        config.overlay_background_opacity = self.opacity_slider.value()
+        config.ui_scan_interval_ms = self.ui_interval_spin.value()
+        config.grouping_distance = self.grouping_slider.value()
 
     def _provider_changed(self) -> None:
         self.api_key_edit.setEnabled(self.translator_combo.currentData() == "deepl")
+
+    @staticmethod
+    def _grouping_label(value: int) -> str:
+        if value < 35:
+            return f"Tight ({value})"
+        if value > 65:
+            return f"Loose ({value})"
+        return f"Normal ({value})"
 
     @staticmethod
     def _select_data(combo: QComboBox, value: object) -> None:
@@ -571,8 +887,13 @@ class MainWindow(QMainWindow):
         self.config = config
         self.worker: TranslationWorker | None = None
         self._stopping = False
+        self._selection_after_stop_requested = False
+        self._selection_after_stop_index: int | None = None
+        self._resume_after_selection = False
+        self._restart_after_stop = False
         self.selectors: list[RegionSelector] = []
         self.overlays: list[TranslationOverlay] = []
+        self.area_editors: list[AreaEditor] = []
         self._pending_replace_index: int | None = None
         self._opacity_save_timer = QTimer(self)
         self._opacity_save_timer.setSingleShot(True)
@@ -617,10 +938,27 @@ class MainWindow(QMainWindow):
         zone_header = QHBoxLayout()
         zone_header.addWidget(self._section("Translation areas"))
         zone_header.addStretch()
-        zone_hint = QLabel("Each area translates independently")
+        zone_hint = QLabel("Drag or resize dashed areas while stopped")
         zone_hint.setObjectName("muted")
         zone_header.addWidget(zone_hint)
+        self.select_button = QPushButton("+ Add area")
+        self.select_button.setToolTip("Draw a new translation area on any display")
+        zone_header.addWidget(self.select_button)
         zone_layout.addLayout(zone_header)
+
+        preset_row = QHBoxLayout()
+        preset_label = QLabel("Area preset")
+        preset_label.setObjectName("fieldLabel")
+        self.preset_combo = QComboBox()
+        self.new_preset_button = QPushButton("New")
+        self.rename_preset_button = QPushButton("Rename")
+        self.delete_preset_button = QPushButton("Delete")
+        preset_row.addWidget(preset_label)
+        preset_row.addWidget(self.preset_combo, 1)
+        preset_row.addWidget(self.new_preset_button)
+        preset_row.addWidget(self.rename_preset_button)
+        preset_row.addWidget(self.delete_preset_button)
+        zone_layout.addLayout(preset_row)
 
         language_row = QHBoxLayout()
         language_label = QLabel("Game language")
@@ -628,8 +966,18 @@ class MainWindow(QMainWindow):
         self.language_combo = QComboBox()
         for label, value in LANGUAGES:
             self.language_combo.addItem(label, value)
+        language_arrow = QLabel("→")
+        language_arrow.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        target_language_label = QLabel("Translated language")
+        target_language_label.setObjectName("fieldLabel")
+        self.target_language_combo = QComboBox()
+        for label, value in TARGET_LANGUAGES:
+            self.target_language_combo.addItem(label, value)
         language_row.addWidget(language_label)
         language_row.addWidget(self.language_combo, 1)
+        language_row.addWidget(language_arrow)
+        language_row.addWidget(target_language_label)
+        language_row.addWidget(self.target_language_combo, 1)
         zone_layout.addLayout(language_row)
 
         self.zone_table = QTableWidget(0, 4)
@@ -652,21 +1000,9 @@ class MainWindow(QMainWindow):
         self.zone_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
         self.zone_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
         self.zone_table.setColumnWidth(0, 44)
-        self.zone_table.setColumnWidth(2, 136)
+        self.zone_table.setColumnWidth(2, 170)
         self.zone_table.setMinimumHeight(175)
         zone_layout.addWidget(self.zone_table, 1)
-
-        zone_buttons = QHBoxLayout()
-        self.select_button = QPushButton("Add")
-        self.replace_button = QPushButton("Reselect")
-        self.remove_button = QPushButton("Remove")
-        self.preview_button = QPushButton("Preview")
-        zone_buttons.addWidget(self.select_button)
-        zone_buttons.addWidget(self.replace_button)
-        zone_buttons.addWidget(self.remove_button)
-        zone_buttons.addStretch()
-        zone_buttons.addWidget(self.preview_button)
-        zone_layout.addLayout(zone_buttons)
 
         opacity_control = QFrame()
         opacity_control.setObjectName("liveControl")
@@ -725,9 +1061,6 @@ class MainWindow(QMainWindow):
 
         self.setCentralWidget(root)
         self.select_button.clicked.connect(self.select_region)
-        self.replace_button.clicked.connect(self.replace_selected_region)
-        self.remove_button.clicked.connect(self.remove_selected_zone)
-        self.preview_button.clicked.connect(self.preview_overlay)
         self.start_button.clicked.connect(self.start_translation)
         self.stop_button.clicked.connect(self.stop_translation)
         self.settings_button.clicked.connect(self.open_settings)
@@ -738,6 +1071,10 @@ class MainWindow(QMainWindow):
         self.zone_table.itemChanged.connect(self._zone_item_changed)
         self.overlay_enabled_checkbox.toggled.connect(self._overlay_visibility_changed)
         self.live_opacity_slider.valueChanged.connect(self._overlay_opacity_changed)
+        self.preset_combo.currentIndexChanged.connect(self._preset_changed)
+        self.new_preset_button.clicked.connect(self._create_preset)
+        self.rename_preset_button.clicked.connect(self._rename_preset)
+        self.delete_preset_button.clicked.connect(self._delete_preset)
 
     @staticmethod
     def _section(text: str) -> QLabel:
@@ -747,6 +1084,8 @@ class MainWindow(QMainWindow):
 
     def _load_config_into_ui(self) -> None:
         self._select_data(self.language_combo, self.config.source_language)
+        self._select_data(self.target_language_combo, self.config.target_language)
+        self._refresh_preset_combo()
         self.live_opacity_slider.blockSignals(True)
         self.live_opacity_slider.setValue(self.config.overlay_background_opacity)
         self.live_opacity_slider.blockSignals(False)
@@ -755,6 +1094,87 @@ class MainWindow(QMainWindow):
         self.overlay_enabled_checkbox.setChecked(self.config.overlay_enabled)
         self.overlay_enabled_checkbox.blockSignals(False)
 
+    def _refresh_preset_combo(self) -> None:
+        self.preset_combo.blockSignals(True)
+        self.preset_combo.clear()
+        self.preset_combo.addItems(self.config.preset_names())
+        index = self.preset_combo.findText(self.config.active_preset)
+        self.preset_combo.setCurrentIndex(max(0, index))
+        self.preset_combo.blockSignals(False)
+        self.delete_preset_button.setEnabled(
+            self.worker is None and len(self.config.preset_names()) > 1
+        )
+
+    def _preset_changed(self) -> None:
+        name = self.preset_combo.currentText()
+        if not name or name == self.config.active_preset:
+            return
+        self._save_all_area_editor_changes()
+        if self.config.switch_preset(name):
+            self.config.save()
+            self._refresh_zone_list()
+            self._rebuild_overlays()
+            if self.worker is not None:
+                self._restart_after_stop = True
+                self.stop_translation()
+
+    def _create_preset(self) -> None:
+        if self.worker is not None:
+            return
+        suggestion = f"Preset {len(self.config.preset_names()) + 1}"
+        name, accepted = QInputDialog.getText(
+            self,
+            "New area preset",
+            "Preset name:",
+            text=suggestion,
+        )
+        if not accepted:
+            return
+        if not self.config.create_preset(name):
+            QMessageBox.information(
+                self, "Preset not created", "Enter a unique preset name."
+            )
+            return
+        self.config.save()
+        self._refresh_preset_combo()
+        self._refresh_zone_list()
+        self._rebuild_overlays()
+
+    def _rename_preset(self) -> None:
+        if self.worker is not None:
+            return
+        name, accepted = QInputDialog.getText(
+            self,
+            "Rename area preset",
+            "Preset name:",
+            text=self.config.active_preset,
+        )
+        if not accepted:
+            return
+        if not self.config.rename_active_preset(name):
+            QMessageBox.information(
+                self, "Preset not renamed", "Enter a unique preset name."
+            )
+            return
+        self.config.save()
+        self._refresh_preset_combo()
+
+    def _delete_preset(self) -> None:
+        if self.worker is not None or len(self.config.preset_names()) <= 1:
+            return
+        answer = QMessageBox.question(
+            self,
+            "Delete area preset",
+            f'Delete "{self.config.active_preset}" and all of its saved areas?',
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        if self.config.delete_active_preset():
+            self.config.save()
+            self._refresh_preset_combo()
+            self._refresh_zone_list()
+            self._rebuild_overlays()
+
     def open_settings(self) -> None:
         if self.worker is not None:
             return
@@ -762,10 +1182,6 @@ class MainWindow(QMainWindow):
         if dialog.exec() == QDialog.DialogCode.Accepted:
             dialog.apply_to(self.config)
             self.config.save()
-            self.live_opacity_slider.blockSignals(True)
-            self.live_opacity_slider.setValue(self.config.overlay_background_opacity)
-            self.live_opacity_slider.blockSignals(False)
-            self.live_opacity_value.setText(f"{self.config.overlay_background_opacity}%")
             self._rebuild_overlays()
             provider = "DeepL" if self.config.translator == "deepl" else "Google"
             quality = self.config.ocr_profile.capitalize()
@@ -791,15 +1207,19 @@ class MainWindow(QMainWindow):
     def select_region(self) -> None:
         self._begin_selection(None)
 
-    def replace_selected_region(self) -> None:
-        row = self.zone_table.currentRow()
-        if row >= 0:
-            self._begin_selection(row)
-
     def _begin_selection(self, replace_index: int | None) -> None:
         if self.worker is not None and self.worker.isRunning():
-            QMessageBox.information(self, "Translation is running", "Stop translation before changing areas.")
+            self._selection_after_stop_requested = True
+            self._selection_after_stop_index = replace_index
+            self._resume_after_selection = True
+            self._restart_after_stop = False
+            self.stop_translation()
             return
+        self._open_selection(replace_index)
+
+    def _open_selection(self, replace_index: int | None) -> None:
+        self._save_all_area_editor_changes()
+        self._hide_area_editors()
         self._close_selectors()
         self._pending_replace_index = replace_index
         screens = list(QGuiApplication.screens())
@@ -820,7 +1240,8 @@ class MainWindow(QMainWindow):
     def _region_selected(self, region: CaptureRegion) -> None:
         self._close_selectors()
         zones = list(self.config.zones)
-        mode = self.config.display_mode if self.config.display_mode in {"dialogue", "ui"} else "dialogue"
+        valid_modes = {value for _label, value in MODE_CHOICES}
+        mode = self.config.display_mode if self.config.display_mode in valid_modes else "auto"
         index = self._pending_replace_index
         if index is not None and 0 <= index < len(zones):
             existing = zones[index]
@@ -837,11 +1258,21 @@ class MainWindow(QMainWindow):
         self._refresh_zone_list(selected_index)
         self._rebuild_overlays()
         self.status_label.setText("Area saved. Add another area or start translating.")
+        self._resume_translation_after_selection()
 
     def _selection_cancelled(self) -> None:
         self._close_selectors()
         self._pending_replace_index = None
         self.status_label.setText("Area selection cancelled.")
+        self._rebuild_area_editors()
+        self._resume_translation_after_selection()
+
+    def _resume_translation_after_selection(self) -> None:
+        if not self._resume_after_selection:
+            return
+        self._resume_after_selection = False
+        if self.config.zones and any(zone.enabled for zone in self.config.zones):
+            QTimer.singleShot(0, self.start_translation)
 
     def _close_selectors(self) -> None:
         selectors = self.selectors
@@ -850,12 +1281,11 @@ class MainWindow(QMainWindow):
             selector.close()
             selector.deleteLater()
 
-    def remove_selected_zone(self) -> None:
-        row = self.zone_table.currentRow()
-        if row < 0 or self.worker is not None:
+    def _remove_area_from_editor(self, row: int) -> None:
+        if self.worker is not None:
             return
         zones = list(self.config.zones)
-        if row >= len(zones):
+        if not (0 <= row < len(zones)):
             return
         zones.pop(row)
         self.config.zones = zones
@@ -866,25 +1296,31 @@ class MainWindow(QMainWindow):
 
     def _zone_selection_changed(self, row: int) -> None:
         valid = 0 <= row < len(self.config.zones)
-        self.replace_button.setEnabled(valid and self.worker is None)
-        self.remove_button.setEnabled(valid and self.worker is None)
-        self.preview_button.setEnabled(valid and self.worker is None)
         if not valid:
             self._update_region_label()
             return
+        if self.worker is None and 0 <= row < len(self.area_editors):
+            self.area_editors[row].raise_()
         self._update_region_label()
 
-    def _zone_mode_toggled(self, row: int, menu_mode: bool) -> None:
-        if self.worker is not None or not (0 <= row < len(self.config.zones)):
+    def _zone_mode_changed(self, row: int, mode: str) -> None:
+        valid_modes = {value for _label, value in MODE_CHOICES}
+        if mode not in valid_modes or not (0 <= row < len(self.config.zones)):
             return
+        if self.config.zones[row].mode == mode:
+            return
+        self._save_all_area_editor_changes()
         self.zone_table.setCurrentCell(row, 1)
         zones = list(self.config.zones)
-        zones[row] = replace(zones[row], mode="ui" if menu_mode else "dialogue")
+        zones[row] = replace(zones[row], mode=mode)
         self.config.zones = zones
         self.config.display_mode = zones[row].mode
         self._save_ui_config()
         self._refresh_zone_list(row)
         self._rebuild_overlays()
+        if self.worker is not None:
+            self._restart_after_stop = True
+            self.stop_translation()
 
     def _zone_item_changed(self, item: QTableWidgetItem) -> None:
         if item.column() == 0:
@@ -897,6 +1333,7 @@ class MainWindow(QMainWindow):
         if not (0 <= row < len(self.config.zones)):
             return
         enabled = item.checkState() == Qt.CheckState.Checked
+        self._save_all_area_editor_changes()
         zones = list(self.config.zones)
         if zones[row].enabled == enabled:
             return
@@ -913,12 +1350,14 @@ class MainWindow(QMainWindow):
         state = "enabled" if enabled else "disabled"
         self.status_label.setText(f"{zones[row].name} {state}.")
         self._refresh_zone_list(row)
+        self._rebuild_area_editors()
 
     def _zone_name_changed(self, item: QTableWidgetItem) -> None:
         row = item.row()
         if self.worker is not None or not (0 <= row < len(self.config.zones)):
             return
         name = item.text().strip() or f"Area {row + 1}"
+        self._save_all_area_editor_changes()
         if item.text() != name:
             self.zone_table.blockSignals(True)
             item.setText(name)
@@ -927,6 +1366,7 @@ class MainWindow(QMainWindow):
         zones[row] = replace(zones[row], name=name)
         self.config.zones = zones
         self._save_ui_config()
+        self._rebuild_area_editors()
 
     def _overlay_opacity_changed(self, opacity: int) -> None:
         self.config.overlay_background_opacity = max(0, min(80, int(opacity)))
@@ -954,6 +1394,8 @@ class MainWindow(QMainWindow):
                 "Enable at least one translation area before starting.",
             )
             return
+        self._save_all_area_editor_changes()
+        self._hide_area_editors()
         self._save_ui_config()
         worker_config = replace(self.config, zones=list(self.config.zones))
         self._stopping = False
@@ -987,33 +1429,12 @@ class MainWindow(QMainWindow):
         self.worker.scan_now()
         self.status_label.setText("Scanning now...")
 
-    def preview_overlay(self) -> None:
-        row = self.zone_table.currentRow()
-        if not (0 <= row < len(self.config.zones)):
-            QMessageBox.information(self, "No area selected", "Select a translation area first.")
-            return
-        zone = self.config.zones[row]
-        if not zone.enabled:
-            QMessageBox.information(self, "Area disabled", "Enable this area before previewing it.")
-            return
-        region = zone.region
-        margin_x = max(4, round(region.width * 0.06))
-        margin_y = max(4, round(region.height * 0.18))
-        text = "Translation overlay preview" if zone.mode == "dialogue" else "Menu label"
-        line = OverlayLine(
-            (margin_x, margin_y, region.width - margin_x, region.height - margin_y),
-            text,
-        )
-        self.overlays[row].set_lines([line])
-        self.status_label.setText(f"Previewing {zone.name} for three seconds.")
-        QTimer.singleShot(3000, self.overlays[row].clear)
-
     def _show_translation(
         self,
         zone_index: int,
         lines: list[OverlayLine],
         source: str,
-        english: str,
+        translated: str,
     ) -> None:
         if self._stopping:
             return
@@ -1026,9 +1447,17 @@ class MainWindow(QMainWindow):
             if 0 <= zone_index < len(self.config.zones)
             else f"Area {zone_index + 1}"
         )
-        if source or english:
+        if source or translated:
+            target_name = next(
+                (
+                    label
+                    for label, value in TARGET_LANGUAGES
+                    if value == self.config.target_language
+                ),
+                "Translation",
+            )
             self.latest_translation = (
-                f"{zone_name}\n\nSOURCE\n{source}\n\nENGLISH\n{english}"
+                f"{zone_name}\n\nSOURCE\n{source}\n\n{target_name.upper()}\n{translated}"
             )
             self.latest_button.setEnabled(True)
 
@@ -1040,7 +1469,24 @@ class MainWindow(QMainWindow):
         self.worker = None
         self._stopping = False
         self._set_settings_enabled(True)
+        if self._selection_after_stop_requested:
+            replace_index = self._selection_after_stop_index
+            self._selection_after_stop_requested = False
+            self._selection_after_stop_index = None
+            self._restart_after_stop = False
+            self.status_label.setText("Ready to select an area...")
+            QTimer.singleShot(0, lambda: self._open_selection(replace_index))
+            return
+        if self._restart_after_stop:
+            self._restart_after_stop = False
+            if self.config.zones and any(zone.enabled for zone in self.config.zones):
+                self.status_label.setText("Applying area changes...")
+                QTimer.singleShot(0, self.start_translation)
+            else:
+                self.status_label.setText("Preset has no enabled areas.")
+            return
         self.status_label.setText("Stopped")
+        self._rebuild_area_editors()
 
     def _clear_overlays(self) -> None:
         for overlay in self.overlays:
@@ -1048,12 +1494,22 @@ class MainWindow(QMainWindow):
 
     def _save_ui_config(self) -> None:
         self.config.source_language = str(self.language_combo.currentData() or "japan")
+        self.config.target_language = str(
+            self.target_language_combo.currentData() or "en"
+        )
         self.config.save()
 
     def _set_settings_enabled(self, enabled: bool) -> None:
         self.language_combo.setEnabled(enabled)
+        self.target_language_combo.setEnabled(enabled)
         self.settings_button.setEnabled(enabled)
-        self.select_button.setEnabled(enabled)
+        self.select_button.setEnabled(True)
+        self.preset_combo.setEnabled(True)
+        self.new_preset_button.setEnabled(enabled)
+        self.rename_preset_button.setEnabled(enabled)
+        self.delete_preset_button.setEnabled(
+            enabled and len(self.config.preset_names()) > 1
+        )
         self.start_button.setEnabled(enabled)
         self.stop_button.setEnabled(not enabled)
         self.zone_table.setEnabled(True)
@@ -1097,17 +1553,21 @@ class MainWindow(QMainWindow):
                 name_item.setForeground(QBrush(QColor("#64748b")))
             self.zone_table.setItem(index, 1, name_item)
 
-            mode_toggle = QPushButton()
-            mode_toggle.setObjectName("modeToggle")
-            mode_toggle.setCheckable(True)
-            mode_toggle.setChecked(zone.mode == "ui")
-            mode_toggle.setText("Menu / UI" if zone.mode == "ui" else "Dialogue")
-            mode_toggle.setToolTip("Click to switch translation mode")
-            mode_toggle.setEnabled(self.worker is None and zone.enabled)
-            mode_toggle.clicked.connect(
-                lambda checked, row=index: self._zone_mode_toggled(row, checked)
+            mode_combo = QComboBox()
+            mode_combo.setObjectName("modeChoice")
+            for label, value in MODE_CHOICES:
+                mode_combo.addItem(label, value)
+            self._select_data(mode_combo, zone.mode)
+            mode_combo.setToolTip(
+                "Auto groups text naturally; manual modes override the grouping"
             )
-            self.zone_table.setCellWidget(index, 2, mode_toggle)
+            mode_combo.setEnabled(zone.enabled)
+            mode_combo.currentIndexChanged.connect(
+                lambda _choice, combo=mode_combo, row=index: self._zone_mode_changed(
+                    row, str(combo.currentData() or "auto")
+                )
+            )
+            self.zone_table.setCellWidget(index, 2, mode_combo)
 
             size_item = QTableWidgetItem(
                 f"{region.display_width} × {region.display_height}"
@@ -1134,6 +1594,80 @@ class MainWindow(QMainWindow):
             overlay.configure(zone, self.config.overlay_background_opacity)
             overlay.set_display_enabled(self.config.overlay_enabled and zone.enabled)
             self.overlays.append(overlay)
+        self._rebuild_area_editors()
+
+    def _rebuild_area_editors(self) -> None:
+        self._close_area_editors()
+        if self.worker is not None or self.selectors:
+            return
+        for index, zone in enumerate(self.config.zones):
+            editor = AreaEditor(index, zone)
+            editor.save_requested.connect(self._save_area_editor)
+            editor.remove_requested.connect(self._remove_area_from_editor)
+            editor.selected.connect(
+                lambda row: self.zone_table.setCurrentCell(row, 1)
+            )
+            self.area_editors.append(editor)
+            editor.show()
+            editor.raise_()
+
+    def _hide_area_editors(self) -> None:
+        for editor in self.area_editors:
+            editor.hide()
+
+    def _close_area_editors(self) -> None:
+        editors = self.area_editors
+        self.area_editors = []
+        for editor in editors:
+            editor.close()
+            editor.deleteLater()
+
+    def _save_area_editor(self, index: int, display_rect: QRect) -> None:
+        if self.worker is not None or not (0 <= index < len(self.config.zones)):
+            return
+        region = capture_region_from_display_rect(display_rect)
+        if region is None:
+            return
+        zones = list(self.config.zones)
+        zones[index] = replace(zones[index], region=region)
+        self.config.zones = zones
+        self._save_ui_config()
+        if 0 <= index < len(self.area_editors):
+            self.area_editors[index].commit(zones[index])
+        if 0 <= index < len(self.overlays):
+            self.overlays[index].configure(
+                zones[index], self.config.overlay_background_opacity
+            )
+        self._refresh_zone_list(index)
+        self.status_label.setText(
+            f"{zones[index].name} saved — {region.display_width} × "
+            f"{region.display_height}."
+        )
+
+    def _save_all_area_editor_changes(self) -> None:
+        if self.worker is not None or not self.area_editors:
+            return
+        zones = list(self.config.zones)
+        changed: list[int] = []
+        for editor in self.area_editors:
+            if not editor.is_dirty or not (0 <= editor.index < len(zones)):
+                continue
+            region = capture_region_from_display_rect(editor.geometry())
+            if region is None:
+                continue
+            zones[editor.index] = replace(zones[editor.index], region=region)
+            changed.append(editor.index)
+        if not changed:
+            return
+        self.config.zones = zones
+        self._save_ui_config()
+        for index in changed:
+            if 0 <= index < len(self.area_editors):
+                self.area_editors[index].commit(zones[index])
+            if 0 <= index < len(self.overlays):
+                self.overlays[index].configure(
+                    zones[index], self.config.overlay_background_opacity
+                )
 
     def _update_region_label(self) -> None:
         row = self.zone_table.currentRow()
@@ -1147,8 +1681,10 @@ class MainWindow(QMainWindow):
         )
 
     def closeEvent(self, event: object) -> None:
+        self._save_all_area_editor_changes()
         self._save_ui_config()
         self._close_selectors()
+        self._close_area_editors()
         if self.worker is not None:
             self.worker.stop()
             self.worker.wait(3000)

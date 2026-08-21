@@ -4,12 +4,13 @@ import os
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtWidgets import QApplication, QPushButton
-from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QApplication, QComboBox
+from PySide6.QtCore import QObject, QRect, Qt, Signal
 
 from onscreentl.config import AppConfig
 from onscreentl.models import CaptureRegion, OverlayLine, TranslationZone
-from onscreentl.ui import MainWindow
+from onscreentl.ui import MainWindow, SettingsDialog
+import onscreentl.ui as ui_module
 
 
 def _app() -> QApplication:
@@ -25,19 +26,266 @@ def _window(monkeypatch) -> MainWindow:
     )
 
 
-def test_area_table_renames_and_toggles_mode(monkeypatch) -> None:
+def test_settings_keep_scan_intervals_and_grouping_distance() -> None:
+    _app()
+    config = AppConfig(
+        scan_interval_ms=250,
+        ui_scan_interval_ms=800,
+        grouping_distance=35,
+        overlay_background_opacity=61,
+    )
+    dialog = SettingsDialog(config)
+
+    assert dialog.interval_spin.value() == 250
+    assert dialog.ui_interval_spin.value() == 800
+    assert dialog.grouping_slider.value() == 35
+    assert not hasattr(dialog, "opacity_slider")
+
+    dialog.interval_spin.setValue(300)
+    dialog.ui_interval_spin.setValue(950)
+    dialog.grouping_slider.setValue(75)
+    dialog.apply_to(config)
+
+    assert config.scan_interval_ms == 300
+    assert config.ui_scan_interval_ms == 950
+    assert config.grouping_distance == 75
+    assert config.overlay_background_opacity == 61
+    dialog.close()
+
+
+def test_settings_quality_is_saved_for_only_the_active_preset(tmp_path) -> None:
+    _app()
+    config = AppConfig(ocr_profile="fast")
+    assert config.create_preset("Books")
+    dialog = SettingsDialog(config)
+    dialog.speed_combo.setCurrentIndex(dialog.speed_combo.findData("accurate"))
+    dialog.apply_to(config)
+    config.save(tmp_path / "preset-quality.json")
+
+    assert config.ocr_profile == "accurate"
+    assert config.switch_preset("Default")
+    assert config.ocr_profile == "fast"
+    assert config.switch_preset("Books")
+    assert config.ocr_profile == "accurate"
+    dialog.close()
+
+
+def test_target_language_is_selectable_next_to_game_language(monkeypatch) -> None:
+    window = _window(monkeypatch)
+
+    assert window.target_language_combo.currentData() == "en"
+    assert [
+        window.target_language_combo.itemData(index)
+        for index in range(window.target_language_combo.count())
+    ] == ["en", "th"]
+
+    window.target_language_combo.setCurrentIndex(
+        window.target_language_combo.findData("th")
+    )
+    window._save_ui_config()
+
+    assert window.config.target_language == "th"
+    window._show_translation(0, [], "こんにちは", "สวัสดี")
+    assert "THAI\nสวัสดี" in window.latest_translation
+    window.close()
+
+
+def test_area_table_renames_and_selects_all_modes(monkeypatch) -> None:
     window = _window(monkeypatch)
 
     name_item = window.zone_table.item(0, 1)
     name_item.setText("Main dialogue")
     assert window.config.zones[0].name == "Main dialogue"
 
-    mode_toggle = window.zone_table.cellWidget(0, 2)
-    assert isinstance(mode_toggle, QPushButton)
-    mode_toggle.click()
-    assert window.config.zones[0].mode == "ui"
-    assert window.zone_table.cellWidget(0, 2).text() == "Menu / UI"
+    mode_combo = window.zone_table.cellWidget(0, 2)
+    assert isinstance(mode_combo, QComboBox)
+    assert [mode_combo.itemData(index) for index in range(mode_combo.count())] == [
+        "auto",
+        "dialogue",
+        "ui",
+        "paragraph",
+    ]
+    mode_combo.setCurrentIndex(mode_combo.findData("paragraph"))
+    assert window.config.zones[0].mode == "paragraph"
 
+    window.close()
+
+
+def test_stopped_mode_shows_persistent_area_editor(monkeypatch) -> None:
+    window = _window(monkeypatch)
+    window.show()
+    _app().processEvents()
+
+    assert len(window.area_editors) == 1
+    editor = window.area_editors[0]
+    assert editor.isVisible()
+    assert editor.save_button.text() == "Save"
+    assert editor.undo_button.text() == "Undo"
+    assert editor.remove_button.text() == "Remove"
+    assert window.select_button.text() == "+ Add area"
+    assert window.select_button.geometry().bottom() < window.zone_table.geometry().top()
+    assert not hasattr(window, "replace_button")
+    assert not hasattr(window, "preview_button")
+    window.close()
+
+
+def test_area_editor_can_undo_and_save_geometry(monkeypatch) -> None:
+    window = _window(monkeypatch)
+    editor = window.area_editors[0]
+    original = QRect(editor.geometry())
+
+    editor.setGeometry(QRect(50, 60, 420, 160))
+    _app().processEvents()
+    assert editor.is_dirty
+    assert editor.save_button.isEnabled()
+    editor.undo_button.click()
+    assert editor.geometry() == original
+    assert not editor.is_dirty
+
+    editor.setGeometry(QRect(50, 60, 420, 160))
+    editor.save_button.click()
+
+    region = window.config.zones[0].region
+    assert (region.display_x, region.display_y) == (50, 60)
+    assert (region.display_width, region.display_height) == (420, 160)
+    assert not editor.is_dirty
+    assert window.zone_table.item(0, 3).text() == "420 × 160"
+    window.close()
+
+
+def test_area_editor_remove_control_removes_area(monkeypatch) -> None:
+    window = _window(monkeypatch)
+
+    window.area_editors[0].remove_button.click()
+
+    assert window.config.zones == []
+    assert window.area_editors == []
+    assert window.zone_table.rowCount() == 0
+    window.close()
+
+
+def test_start_saves_and_hides_editors_then_stop_restores_them(monkeypatch) -> None:
+    window = _window(monkeypatch)
+
+    class FakeWorker(QObject):
+        status = Signal(str)
+        translated = Signal(int, object, str, str)
+        failed = Signal(str)
+        finished = Signal()
+
+        def __init__(self, config: AppConfig) -> None:
+            super().__init__()
+            self.config = config
+
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+        def wait(self, _milliseconds: int) -> None:
+            pass
+
+        def isRunning(self) -> bool:
+            return True
+
+    monkeypatch.setattr(ui_module, "TranslationWorker", FakeWorker)
+    window.area_editors[0].setGeometry(QRect(70, 80, 400, 150))
+
+    window.start_translation()
+
+    assert window.config.zones[0].region.display_x == 70
+    assert window.config.zones[0].region.display_y == 80
+    assert all(editor.isHidden() for editor in window.area_editors)
+
+    worker = window.worker
+    assert worker is not None
+    worker.finished.emit()
+    _app().processEvents()
+
+    assert window.worker is None
+    assert len(window.area_editors) == 1
+    assert window.area_editors[0].isVisible()
+    window.close()
+
+
+def test_mode_change_while_running_requests_safe_restart(monkeypatch) -> None:
+    window = _window(monkeypatch)
+
+    class FakeRunningWorker:
+        stopped = False
+
+        def isRunning(self) -> bool:
+            return True
+
+        def stop(self) -> None:
+            self.stopped = True
+
+    worker = FakeRunningWorker()
+    window.worker = worker
+    mode_combo = window.zone_table.cellWidget(0, 2)
+    mode_combo.setCurrentIndex(mode_combo.findData("auto"))
+
+    assert window.config.zones[0].mode == "auto"
+    assert worker.stopped
+    assert window._restart_after_stop
+    window.worker = None
+    window.close()
+
+
+def test_add_area_while_running_stops_then_opens_selector(monkeypatch) -> None:
+    window = _window(monkeypatch)
+    opened: list[int | None] = []
+    monkeypatch.setattr(window, "_open_selection", opened.append)
+
+    class FakeRunningWorker:
+        stopped = False
+
+        def isRunning(self) -> bool:
+            return True
+
+        def stop(self) -> None:
+            self.stopped = True
+
+    worker = FakeRunningWorker()
+    window.worker = worker
+
+    window.select_region()
+    assert worker.stopped
+    window._worker_finished()
+    _app().processEvents()
+
+    assert opened == [None]
+    assert window._resume_after_selection
+    window._resume_after_selection = False
+    window.close()
+
+
+def test_switching_presets_while_running_requests_restart(monkeypatch) -> None:
+    window = _window(monkeypatch)
+    second_region = CaptureRegion(30, 40, 300, 100, 30, 40, 330, 140)
+    assert window.config.create_preset("Store UI")
+    window.config.ocr_profile = "balanced"
+    window.config.zones = [TranslationZone(second_region, "ui", "Store")]
+    assert window.config.switch_preset("Default")
+    window._refresh_preset_combo()
+
+    class FakeRunningWorker:
+        stopped = False
+
+        def stop(self) -> None:
+            self.stopped = True
+
+    worker = FakeRunningWorker()
+    window.worker = worker
+    window.preset_combo.setCurrentText("Store UI")
+
+    assert window.config.active_preset == "Store UI"
+    assert window.config.ocr_profile == "balanced"
+    assert window.config.zones[0].name == "Store"
+    assert worker.stopped
+    assert window._restart_after_stop
+    window.worker = None
     window.close()
 
 

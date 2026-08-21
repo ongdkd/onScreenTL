@@ -1,6 +1,6 @@
 # OnScreenTL
 
-OnScreenTL is a Windows desktop prototype for translating Japanese or Chinese game text into English. It captures only the area you select, runs OCR when that area changes, caches repeated translations, and draws a click-through English overlay over the game.
+OnScreenTL is a Windows desktop prototype for translating Japanese or Chinese game text into English or Thai. It captures only the area you select, runs OCR when that area changes, caches repeated translations, and draws a click-through translated overlay over the game.
 
 ## Install
 
@@ -14,12 +14,13 @@ The first time each OCR language is used, PaddleOCR downloads its recognition mo
 
 ## Use
 
-1. Choose Japanese, Simplified Chinese, or Traditional Chinese.
-2. Click **Add**, then drag around the part of the game to watch.
+1. Choose the game language, then choose English or Thai as the translated language.
+2. Click **+ Add area** above the area table, then drag around the part of the game to watch.
    A selector appears on every connected display; drag within the monitor containing the game text.
-3. Give each area a name and choose **Dialogue** for subtitle boxes or **Menu / UI** for individual labels. Add more areas when needed.
-4. Open **Settings** to choose OCR quality, translator, API key, and scan interval. Keep OCR quality on **Fast** for live gameplay.
-5. Use **Preview** to confirm placement, then click **Start**.
+3. While translation is stopped, every area remains visible as a dashed editor. Drag inside it to move it, drag its border or corners to resize it, then use **Save**, **Undo**, or **Remove** directly on the area.
+4. Give each area a name and choose **Auto**, **Dialogue**, **Menu / UI**, or **Paragraph / Chat**. Auto is recommended for most screens.
+5. Open **Settings** to choose OCR quality for the active preset, translator, API key, scan intervals, and grouping distance. Keep OCR quality on **Fast** for live gameplay; each preset remembers its own quality.
+6. Click **Start**. The dashed editors disappear and become click-through translation overlays; stopping restores the editors.
 
 Shortcuts:
 
@@ -29,13 +30,16 @@ Shortcuts:
 
 The Google option needs no key and is suitable for testing, but it uses an unofficial public endpoint and may be rate-limited. For a more dependable setup, choose DeepL API and enter a DeepL API key.
 
-The English translation is drawn directly over the selected game area. The window is click-through and is forced above borderless-windowed games. Exclusive fullscreen can take control of the display above all desktop overlays, so use borderless-windowed mode when the overlay is not visible.
+The translation is drawn directly over the selected game area. The window is click-through and is forced above borderless-windowed games. Exclusive fullscreen can take control of the display above all desktop overlays, so use borderless-windowed mode when the overlay is not visible.
 
 ## Game compatibility and safety
 
 OnScreenTL reads screen pixels only. It does not inject code, read game memory, automate input, or alter game files. Borderless-windowed mode usually captures more reliably than exclusive fullscreen. Some anti-cheat or protected-content systems may still prevent screen capture; do not try to bypass them.
 
-OnScreenTL can watch multiple areas at once. Use Dialogue mode for fixed text boxes and Menu / UI mode for menu regions containing individual labels.
+OnScreenTL can watch multiple areas at once. Auto groups nearby text naturally, Dialogue combines an area into one box, Menu / UI keeps labels separate, and Paragraph / Chat creates one box per visual text block. Grouping distance controls how readily Auto and Paragraph / Chat combine nearby lines.
+Each area is scheduled independently. Dialogue areas use the faster dialogue interval, while mostly static menu areas use the menu interval. If processing falls behind, OnScreenTL keeps only the newest waiting screenshot for each area.
+
+Use area presets to keep separate layouts for screens such as Main Menu UI, Store UI, and Skill Info UI. Switching presets, adding an area, or changing its mode while translation is running briefly restarts the processing worker and then resumes automatically.
 
 ## Development
 
