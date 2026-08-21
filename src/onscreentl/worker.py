@@ -63,6 +63,22 @@ def zone_scan_interval_seconds(config: AppConfig, zone: TranslationZone) -> floa
     return max(0.05, interval_ms / 1000)
 
 
+def zone_safety_refresh_seconds(config: AppConfig, zone: TranslationZone) -> float:
+    """Bound how long an existing overlay can go without OCR confirmation."""
+
+    return min(6.0, max(1.25, zone_scan_interval_seconds(config, zone) * 4))
+
+
+def frame_needs_ocr(
+    difference: float,
+    threshold: float,
+    now: float,
+    last_ocr_at: float,
+    safety_refresh: float,
+) -> bool:
+    return difference >= threshold or now - last_ocr_at >= safety_refresh
+
+
 def ocr_text_key(
     zone: TranslationZone,
     lines: list[OcrLine],
@@ -313,7 +329,8 @@ class TranslationWorker(QThread):
         zone_count = len(self.config.zones)
         now = time.monotonic()
         next_scan_at = [now] * zone_count
-        previous_frames: list[object | None] = [None] * zone_count
+        reference_frames: list[object | None] = [None] * zone_count
+        last_ocr_at = [float("-inf")] * zone_count
         frame_sequences = [0] * zone_count
         text_revisions = [0] * zone_count
         last_text_keys: list[tuple[str, ...] | None] = [None] * zone_count
@@ -341,7 +358,8 @@ class TranslationWorker(QThread):
                     continue
                 pending_frames.discard(zone_index)
                 pending_translations.pop(zone_index, None)
-                previous_frames[zone_index] = None
+                reference_frames[zone_index] = None
+                last_ocr_at[zone_index] = float("-inf")
                 last_text_keys[zone_index] = None
                 last_layout_keys[zone_index] = None
                 last_payloads[zone_index] = None
@@ -365,10 +383,21 @@ class TranslationWorker(QThread):
                 if frame is None:
                     continue
                 difference = frame_difference(
-                    previous_frames[zone_index], frame  # type: ignore[arg-type]
+                    reference_frames[zone_index], frame  # type: ignore[arg-type]
                 )
-                previous_frames[zone_index] = frame.copy()
-                if force or difference >= self.config.change_threshold:
+                safety_refresh = zone_safety_refresh_seconds(self.config, zone)
+                if force or frame_needs_ocr(
+                    difference,
+                    self.config.change_threshold,
+                    now,
+                    last_ocr_at[zone_index],
+                    safety_refresh,
+                ):
+                    # Keep the last submitted image as the comparison baseline.
+                    # This lets small fade animations accumulate instead of being
+                    # forgotten one capture interval at a time.
+                    reference_frames[zone_index] = frame.copy()
+                    last_ocr_at[zone_index] = now
                     frame_sequences[zone_index] += 1
                     pending_frames.put(
                         PendingFrame(

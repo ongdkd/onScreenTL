@@ -23,6 +23,8 @@ from onscreentl.worker import (
     ocr_layout_key,
     ocr_layout_matches,
     ocr_text_key,
+    frame_needs_ocr,
+    zone_safety_refresh_seconds,
     zone_scan_interval_seconds,
 )
 
@@ -147,6 +149,25 @@ def test_scan_intervals_are_selected_independently_by_area_mode() -> None:
         config, TranslationZone(region, "dialogue")
     ) == 0.2
     assert zone_scan_interval_seconds(config, TranslationZone(region, "ui")) == 0.85
+
+
+def test_safety_refresh_forces_ocr_when_pixels_look_unchanged() -> None:
+    region = CaptureRegion(0, 0, 100, 80, 0, 0, 100, 80)
+    config = AppConfig(scan_interval_ms=350, ui_scan_interval_ms=700)
+    dialogue = TranslationZone(region, "dialogue")
+    menu = TranslationZone(region, "ui")
+
+    dialogue_refresh = zone_safety_refresh_seconds(config, dialogue)
+    menu_refresh = zone_safety_refresh_seconds(config, menu)
+    assert dialogue_refresh < menu_refresh
+    assert not frame_needs_ocr(0.0, 3.5, 10.0, 9.0, dialogue_refresh)
+    assert frame_needs_ocr(
+        0.0,
+        3.5,
+        10.0 + dialogue_refresh,
+        10.0,
+        dialogue_refresh,
+    )
 
 
 def test_latest_frame_buffer_replaces_waiting_frame_for_same_area() -> None:
@@ -336,6 +357,15 @@ def test_frame_difference() -> None:
     assert frame_difference(None, black) == float("inf")
     assert frame_difference(black, black) == 0
     assert frame_difference(black, white) == 255
+
+
+def test_frame_difference_detects_small_local_text_change() -> None:
+    before = np.zeros((100, 100, 3), dtype=np.uint8)
+    after = before.copy()
+    after[48:52, 40:60] = 255
+
+    assert np.abs(after.astype(np.int16) - before).mean() < 3.5
+    assert frame_difference(before, after) >= 3.5
 
 
 def test_translation_cache(tmp_path: Path) -> None:

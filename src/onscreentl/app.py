@@ -7,7 +7,8 @@ import sys
 from pathlib import Path
 
 from PySide6.QtGui import QColor, QFontDatabase, QPalette
-from PySide6.QtWidgets import QApplication
+from PySide6.QtNetwork import QLocalServer, QLocalSocket
+from PySide6.QtWidgets import QApplication, QMessageBox
 
 from .config import AppConfig, app_data_dir
 from .hotkeys import GlobalHotkeys
@@ -59,6 +60,8 @@ QComboBox#modeChoice {
 }
 """
 
+INSTANCE_SERVER_NAME = "OnScreenTL-single-instance"
+
 
 def _enable_dpi_awareness() -> None:
     try:
@@ -75,6 +78,41 @@ def _load_ui_fonts() -> None:
         path = font_dir / filename
         if path.exists():
             QFontDatabase.addApplicationFont(str(path))
+
+
+def _another_instance_is_running() -> bool:
+    socket = QLocalSocket()
+    socket.connectToServer(INSTANCE_SERVER_NAME)
+    if not socket.waitForConnected(300):
+        return False
+    socket.write(b"activate")
+    socket.waitForBytesWritten(200)
+    socket.disconnectFromServer()
+    return True
+
+
+def _listen_for_second_instance(window: MainWindow) -> QLocalServer | None:
+    server = QLocalServer(window)
+    if not server.listen(INSTANCE_SERVER_NAME):
+        if _another_instance_is_running():
+            return None
+        # A crashed process can leave a stale local-server endpoint.
+        QLocalServer.removeServer(INSTANCE_SERVER_NAME)
+        if not server.listen(INSTANCE_SERVER_NAME):
+            logging.warning("Could not create the single-instance server.")
+            return server
+
+    def activate_window() -> None:
+        while server.hasPendingConnections():
+            connection = server.nextPendingConnection()
+            connection.readAll()
+            connection.disconnectFromServer()
+        window.showNormal()
+        window.raise_()
+        window.activateWindow()
+
+    server.newConnection.connect(activate_window)
+    return server
 
 
 def main() -> int:
@@ -99,19 +137,38 @@ def main() -> int:
     app.setPalette(palette)
     app.setStyleSheet(STYLE)
 
+    if _another_instance_is_running():
+        return 0
+
     window = MainWindow(AppConfig.load())
+    instance_server = _listen_for_second_instance(window)
+    if instance_server is None:
+        window.close()
+        return 0
     hotkeys = GlobalHotkeys()
     app.installNativeEventFilter(hotkeys)
     hotkeys.toggle_requested.connect(window.toggle_translation)
     hotkeys.select_requested.connect(window.select_region)
     hotkeys.scan_requested.connect(window.scan_now)
+    hotkeys.preset_requested.connect(window.cycle_preset)
+    hotkeys.previous_preset_requested.connect(window.previous_preset)
     registered = hotkeys.register()
     if not registered:
-        window.status_label.setText(
-            "Ready — one or more F8/F9/F10 shortcuts are already used by another app."
+        failed = ", ".join(hotkeys.failed_shortcuts)
+        logging.warning("Global shortcuts unavailable: %s", failed)
+        window.show()
+        QMessageBox.warning(
+            window,
+            "Shortcuts unavailable",
+            "Windows could not register these shortcuts:\n\n"
+            f"{failed}\n\n"
+            "Close another copy of OnScreenTL or any app using those shortcuts, "
+            "then restart OnScreenTL.",
         )
     app.aboutToQuit.connect(hotkeys.unregister)
     window.show()
+    # Keep the server alive for the full application lifetime.
+    window._instance_server = instance_server  # type: ignore[attr-defined]
     return app.exec()
 
 

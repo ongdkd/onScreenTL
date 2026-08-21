@@ -278,14 +278,42 @@ def test_switching_presets_while_running_requests_restart(monkeypatch) -> None:
 
     worker = FakeRunningWorker()
     window.worker = worker
-    window.preset_combo.setCurrentText("Store UI")
+    window.cycle_preset()
 
     assert window.config.active_preset == "Store UI"
     assert window.config.ocr_profile == "balanced"
     assert window.config.zones[0].name == "Store"
     assert worker.stopped
     assert window._restart_after_stop
+    assert len(window.preset_indicators) == 1
+    assert window.preset_indicators[0].preset_name == "Store UI"
+    assert window.preset_indicators[0].isVisible()
     window.worker = None
+    window.close()
+
+
+def test_f11_preset_cycle_wraps_to_first_preset(monkeypatch) -> None:
+    window = _window(monkeypatch)
+    assert window.config.create_preset("Books")
+    window._refresh_preset_combo()
+
+    window.cycle_preset()
+
+    assert window.config.active_preset == "Default"
+    assert window.preset_combo.currentText() == "Default"
+    window.close()
+
+
+def test_arrow_preset_shortcuts_move_both_directions(monkeypatch) -> None:
+    window = _window(monkeypatch)
+    assert window.config.create_preset("Books")
+    window._refresh_preset_combo()
+
+    window.previous_preset()
+    assert window.config.active_preset == "Default"
+
+    window.cycle_preset()
+    assert window.config.active_preset == "Books"
     window.close()
 
 
@@ -347,6 +375,23 @@ def test_translation_checkbox_hides_and_restores_latest_overlay(monkeypatch) -> 
     assert not overlay.isHidden()
     assert overlay._lines[0].text == "New translation"
 
+    window.close()
+
+
+def test_translation_checkbox_also_controls_preset_indicator(monkeypatch) -> None:
+    window = _window(monkeypatch)
+    window.worker = object()
+    window._show_preset_indicators()
+    assert len(window.preset_indicators) == 1
+
+    window.overlay_enabled_checkbox.setChecked(False)
+    assert window.preset_indicators == []
+
+    window.overlay_enabled_checkbox.setChecked(True)
+    assert len(window.preset_indicators) == 1
+    assert window.preset_indicators[0].preset_name == "Default"
+
+    window.worker = None
     window.close()
 
 

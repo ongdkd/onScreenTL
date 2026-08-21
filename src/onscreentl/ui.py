@@ -444,6 +444,63 @@ class AreaEditor(QWidget):
             )
 
 
+class PresetIndicator(QWidget):
+    """Small click-through label identifying the active preset."""
+
+    def __init__(self, preset_name: str, screen: QScreen) -> None:
+        super().__init__()
+        self.preset_name = preset_name
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+            | Qt.WindowType.WindowTransparentForInput
+            | Qt.WindowType.WindowDoesNotAcceptFocus
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        screen_geometry = screen.geometry()
+        width = max(120, min(340, 78 + len(preset_name) * 7))
+        self.setGeometry(
+            screen_geometry.left() + 12,
+            screen_geometry.top() + 12,
+            width,
+            28,
+        )
+
+    def show_indicator(self) -> None:
+        self.show()
+        self.raise_()
+        self.update()
+        QTimer.singleShot(0, self._apply_windows_overlay_flags)
+
+    def paintEvent(self, event: object) -> None:
+        del event
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(3, 8, 18, 185))
+        painter.drawRoundedRect(self.rect().adjusted(0, 0, -1, -1), 6, 6)
+        painter.setPen(QColor("#dbeafe"))
+        painter.setFont(QFont("Segoe UI", 9, QFont.Weight.DemiBold))
+        painter.drawText(
+            self.rect().adjusted(9, 0, -9, 0),
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            f"Preset: {self.preset_name}",
+        )
+
+    def _apply_windows_overlay_flags(self) -> None:
+        if not self.isVisible():
+            return
+        try:
+            hwnd = int(self.winId())
+            user32 = ctypes.windll.user32
+            user32.SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010)
+            user32.SetWindowDisplayAffinity(hwnd, 0x00000011)
+        except (AttributeError, OSError, TypeError, ValueError):
+            pass
+
+
 @dataclass(slots=True)
 class _OverlayCardLine:
     order: int
@@ -894,6 +951,7 @@ class MainWindow(QMainWindow):
         self.selectors: list[RegionSelector] = []
         self.overlays: list[TranslationOverlay] = []
         self.area_editors: list[AreaEditor] = []
+        self.preset_indicators: list[PresetIndicator] = []
         self._pending_replace_index: int | None = None
         self._opacity_save_timer = QTimer(self)
         self._opacity_save_timer.setSingleShot(True)
@@ -1052,7 +1110,8 @@ class MainWindow(QMainWindow):
         self.status_label = QLabel("Ready", root)
         self.status_label.hide()
         help_label = QLabel(
-            "F8 start/stop  •  F9 add area  •  F10 scan now  •  "
+            "F8 start/stop  •  F9 add area  •  F10 scan  •  "
+            "Ctrl+Shift+↑/↓ presets  •  "
             "Use borderless-windowed mode"
         )
         help_label.setObjectName("muted")
@@ -1115,8 +1174,10 @@ class MainWindow(QMainWindow):
             self._refresh_zone_list()
             self._rebuild_overlays()
             if self.worker is not None:
+                self._show_preset_indicators()
                 self._restart_after_stop = True
                 self.stop_translation()
+            self.status_label.setText(f"Preset: {self.config.active_preset}")
 
     def _create_preset(self) -> None:
         if self.worker is not None:
@@ -1346,6 +1407,7 @@ class MainWindow(QMainWindow):
                 self.overlays[row].clear()
         if self.worker is not None:
             self.worker.set_zone_enabled(row, enabled)
+            self._show_preset_indicators()
         self._save_ui_config()
         state = "enabled" if enabled else "disabled"
         self.status_label.setText(f"{zones[row].name} {state}.")
@@ -1379,6 +1441,10 @@ class MainWindow(QMainWindow):
         self.config.overlay_enabled = bool(enabled)
         for zone, overlay in zip(self.config.zones, self.overlays):
             overlay.set_display_enabled(self.config.overlay_enabled and zone.enabled)
+        if enabled and self.worker is not None:
+            self._show_preset_indicators()
+        else:
+            self._hide_preset_indicators()
         self._opacity_save_timer.start()
 
     def start_translation(self) -> None:
@@ -1396,6 +1462,7 @@ class MainWindow(QMainWindow):
             return
         self._save_all_area_editor_changes()
         self._hide_area_editors()
+        self._show_preset_indicators()
         self._save_ui_config()
         worker_config = replace(self.config, zones=list(self.config.zones))
         self._stopping = False
@@ -1412,6 +1479,8 @@ class MainWindow(QMainWindow):
             return
         self._stopping = True
         self._clear_overlays()
+        if not self._restart_after_stop:
+            self._hide_preset_indicators()
         self.status_label.setText("Stopping...")
         self.worker.stop()
         self.stop_button.setEnabled(False)
@@ -1428,6 +1497,24 @@ class MainWindow(QMainWindow):
             return
         self.worker.scan_now()
         self.status_label.setText("Scanning now...")
+
+    def cycle_preset(self, direction: int = 1) -> None:
+        names = self.config.preset_names()
+        if len(names) <= 1:
+            self.status_label.setText("Create another preset before using F11.")
+            if self.worker is not None:
+                self._show_preset_indicators()
+            return
+        try:
+            current_index = names.index(self.config.active_preset)
+        except ValueError:
+            current_index = -1
+        step = -1 if direction < 0 else 1
+        next_name = names[(current_index + step) % len(names)]
+        self.preset_combo.setCurrentText(next_name)
+
+    def previous_preset(self) -> None:
+        self.cycle_preset(-1)
 
     def _show_translation(
         self,
@@ -1470,6 +1557,7 @@ class MainWindow(QMainWindow):
         self._stopping = False
         self._set_settings_enabled(True)
         if self._selection_after_stop_requested:
+            self._hide_preset_indicators()
             replace_index = self._selection_after_stop_index
             self._selection_after_stop_requested = False
             self._selection_after_stop_index = None
@@ -1484,8 +1572,11 @@ class MainWindow(QMainWindow):
                 QTimer.singleShot(0, self.start_translation)
             else:
                 self.status_label.setText("Preset has no enabled areas.")
+                self._hide_preset_indicators()
+                self._rebuild_area_editors()
             return
         self.status_label.setText("Stopped")
+        self._hide_preset_indicators()
         self._rebuild_area_editors()
 
     def _clear_overlays(self) -> None:
@@ -1622,6 +1713,37 @@ class MainWindow(QMainWindow):
             editor.close()
             editor.deleteLater()
 
+    def _show_preset_indicators(self) -> None:
+        self._hide_preset_indicators()
+        if not self.config.overlay_enabled:
+            return
+        screens = list(QGuiApplication.screens())
+        if not screens:
+            return
+        monitor_indices = sorted(
+            {
+                zone.region.monitor_index
+                for zone in self.config.zones
+                if zone.enabled and 0 <= zone.region.monitor_index < len(screens)
+            }
+        )
+        if not monitor_indices:
+            monitor_indices = [0]
+        for monitor_index in monitor_indices:
+            indicator = PresetIndicator(
+                self.config.active_preset,
+                screens[monitor_index],
+            )
+            self.preset_indicators.append(indicator)
+            indicator.show_indicator()
+
+    def _hide_preset_indicators(self) -> None:
+        indicators = self.preset_indicators
+        self.preset_indicators = []
+        for indicator in indicators:
+            indicator.close()
+            indicator.deleteLater()
+
     def _save_area_editor(self, index: int, display_rect: QRect) -> None:
         if self.worker is not None or not (0 <= index < len(self.config.zones)):
             return
@@ -1685,6 +1807,7 @@ class MainWindow(QMainWindow):
         self._save_ui_config()
         self._close_selectors()
         self._close_area_editors()
+        self._hide_preset_indicators()
         if self.worker is not None:
             self.worker.stop()
             self.worker.wait(3000)

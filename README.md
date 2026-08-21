@@ -27,10 +27,13 @@ Shortcuts:
 - `F8`: start or stop translation
 - `F9`: add a new area
 - `F10`: force an immediate scan
+- `F11`: switch to the next area preset
+- `Ctrl+Shift+Up`: switch to the previous area preset
+- `Ctrl+Shift+Down`: switch to the next area preset
 
 The Google option needs no key and is suitable for testing, but it uses an unofficial public endpoint and may be rate-limited. For a more dependable setup, choose DeepL API and enter a DeepL API key.
 
-The translation is drawn directly over the selected game area. The window is click-through and is forced above borderless-windowed games. Exclusive fullscreen can take control of the display above all desktop overlays, so use borderless-windowed mode when the overlay is not visible.
+The translation is drawn directly over the selected game area. A small click-through label at the top-left identifies the active preset while translation is running. The windows are forced above borderless-windowed games. Exclusive fullscreen can take control of the display above all desktop overlays, so use borderless-windowed mode when the overlay is not visible.
 
 ## Game compatibility and safety
 
