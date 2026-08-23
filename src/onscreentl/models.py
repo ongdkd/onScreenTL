@@ -62,6 +62,7 @@ class OcrLine:
 class OverlayLine:
     box: tuple[int, int, int, int]
     text: str
+    role: str = "text"
 
 
 @dataclass(frozen=True, slots=True)

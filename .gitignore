@@ -8,3 +8,9 @@ build/
 dist/
 *.egg-info/
 config.local.json
+
+# Android / Gradle
+.gradle/
+android/local.properties
+android/.idea/
+*.iml

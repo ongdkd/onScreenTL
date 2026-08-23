@@ -20,7 +20,16 @@ The first time each OCR language is used, PaddleOCR downloads its recognition mo
 3. While translation is stopped, every area remains visible as a dashed editor. Drag inside it to move it, drag its border or corners to resize it, then use **Save**, **Undo**, or **Remove** directly on the area.
 4. Give each area a name and choose **Auto**, **Dialogue**, **Menu / UI**, or **Paragraph / Chat**. Auto is recommended for most screens.
 5. Open **Settings** to choose OCR quality for the active preset, translator, API key, scan intervals, and grouping distance. Keep OCR quality on **Fast** for live gameplay; each preset remembers its own quality.
-6. Click **Start**. The dashed editors disappear and become click-through translation overlays; stopping restores the editors.
+6. Choose a **Game glossary**. **General** uses only your shared terms, **Lord of Mysteries (LOTM)** adds the bundled English/Thai lore terms, and **Auto-detect game** watches the foreground window title and process name. Manual selection is recommended if the game exposes a generic window name.
+7. Click **Start**. The dashed editors disappear and become click-through translation overlays; stopping restores the editors.
+
+Click **Latest** while translation is running to edit the complete translated sentence. **Apply correction** updates the current overlay immediately and saves the exact sentence for the active game profile. Select or type a source term and preferred translation, then choose **Save glossary term** to override or add a reusable term in that profile. LOTM includes characters, core lore, pathways, Tarot honorifics, and common Sequence names for English and Thai; user-saved entries override bundled entries.
+
+Click **Copy screen** to copy the selected game monitor with the current translations composited into the image. Paste it directly into chat or an image editor. By default, the live overlay is excluded from normal Windows capture so OCR receives the original game text instead of repeatedly reading its own translation.
+
+To show the same live in-game translation in OBS **Display Capture**, open **Settings** and enable **Visible in OBS Display Capture / screen sharing**. OBS, screenshots, and screen-sharing apps can then see the translation overlay directly. Because OnScreenTL screen capture may also see the translation, this mode can slightly reduce OCR stability when translated text covers the original text.
+
+Alternatively, click **OBS output** and add **Window Capture → OnScreenTL OBS Output** above the game source. Add a **Chroma Key** filter using green. This separate output stays captureable without exposing the in-game overlay to OnScreenTL OCR.
 
 Shortcuts:
 

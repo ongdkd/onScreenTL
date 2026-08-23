@@ -31,7 +31,9 @@ from PySide6.QtWidgets import (
 )
 
 from .config import AppConfig
+from .glossaries import GLOSSARY_PROFILE_CHOICES
 from .models import CaptureRegion, OverlayLine, TranslationZone
+from .translation import TranslationCache
 from .worker import TranslationWorker
 
 
@@ -511,6 +513,7 @@ class _OverlayCardLine:
 class _OverlayCard:
     rectangle: QRect
     lines: list[_OverlayCardLine]
+    compact: bool = False
 
 
 class TranslationOverlay(QWidget):
@@ -519,6 +522,7 @@ class TranslationOverlay(QWidget):
         self._zone: TranslationZone | None = None
         self._lines: list[OverlayLine] = []
         self._display_enabled = True
+        self._capture_visible = False
         self._background_alpha = round(255 * 0.28)
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
@@ -530,9 +534,15 @@ class TranslationOverlay(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
 
-    def configure(self, zone: TranslationZone, background_opacity: int = 28) -> None:
+    def configure(
+        self,
+        zone: TranslationZone,
+        background_opacity: int = 28,
+        capture_visible: bool = False,
+    ) -> None:
         self._zone = zone
         self.set_background_opacity(background_opacity)
+        self.set_capture_visible(capture_visible)
         region = zone.region
         self.setGeometry(
             region.display_x,
@@ -546,6 +556,13 @@ class TranslationOverlay(QWidget):
         opacity = max(0, min(80, int(opacity)))
         self._background_alpha = round(255 * opacity / 100)
         self.update()
+
+    def set_capture_visible(self, visible: bool) -> None:
+        self._capture_visible = bool(visible)
+        self._apply_windows_overlay_flags()
+
+    def _windows_display_affinity(self) -> int:
+        return 0x00000000 if self._capture_visible else 0x00000011
 
     def set_display_enabled(self, enabled: bool) -> None:
         self._display_enabled = bool(enabled)
@@ -611,12 +628,38 @@ class TranslationOverlay(QWidget):
             if target.isEmpty() or not line.text.strip():
                 continue
             target = self._ensure_text_height(target, line.text)
-            entries.append(
-                _OverlayCard(
-                    target,
-                    [_OverlayCardLine(index, line.text.strip())],
+            compact = self._is_compact_dialogue_label(line)
+            card_line = _OverlayCardLine(index, line.text.strip())
+            if compact and entries and entries[-1].compact:
+                previous = entries[-1]
+                previous_source = self._source_rect(
+                    self._lines[previous.lines[-1].order]
                 )
-            )
+                current_source = self._source_rect(line)
+                y_delta = current_source.center().y() - previous_source.center().y()
+                x_delta = abs(
+                    current_source.center().x() - previous_source.center().x()
+                )
+                stacked = (
+                    y_delta >= min(current_source.height(), previous_source.height()) * 0.5
+                    and y_delta <= max(current_source.height(), previous_source.height()) * 2.5
+                    and x_delta <= max(current_source.width(), previous_source.width()) * 0.75
+                )
+                if stacked:
+                    combined_lines = [*previous.lines, card_line]
+                    combined = previous.rectangle.united(target)
+                    preferred_height = min(
+                        self.height(), max(34, len(combined_lines) * 18 + 8)
+                    )
+                    center_y = combined.center().y()
+                    combined.setHeight(preferred_height)
+                    combined.moveTop(center_y - preferred_height // 2)
+                    combined = self._ensure_text_height(
+                        combined, self._card_text(combined_lines)
+                    )
+                    entries[-1] = _OverlayCard(combined, combined_lines, True)
+                    continue
+            entries.append(_OverlayCard(target, [card_line], compact))
 
         # Keep every translation independent. Each card starts at its source
         # position and moves only as far as needed to clear cards already laid
@@ -631,7 +674,7 @@ class TranslationOverlay(QWidget):
                 [item.rectangle for item in placed],
                 bounds,
             )
-            placed.append(_OverlayCard(rectangle, card.lines))
+            placed.append(_OverlayCard(rectangle, card.lines, card.compact))
         return placed
 
     @staticmethod
@@ -737,7 +780,17 @@ class TranslationOverlay(QWidget):
         if target.isEmpty() or self._zone is None:
             return QRect()
         if self._zone.mode == "dialogue":
-            minimum_height = min(self.height(), max(40, round(self.height() * 0.34)))
+            if self._is_compact_dialogue_label(line):
+                minimum_width = min(
+                    self.width(), max(120, len(line.text.strip()) * 10 + 24)
+                )
+                if target.width() < minimum_width:
+                    center_x = target.center().x()
+                    target.setLeft(center_x - minimum_width // 2)
+                    target.setWidth(minimum_width)
+                minimum_height = min(self.height(), max(34, target.height()))
+            else:
+                minimum_height = min(self.height(), max(36, target.height()))
             if target.height() < minimum_height:
                 target.setTop(max(0, target.center().y() - minimum_height // 2))
                 target.setHeight(minimum_height)
@@ -750,6 +803,19 @@ class TranslationOverlay(QWidget):
                 target.setWidth(minimum_width)
             target = target.adjusted(-3, -2, 3, 2)
         return self._clamp_rect(target, self.rect().adjusted(2, 2, -2, -2))
+
+    def _is_compact_dialogue_label(self, line: OverlayLine) -> bool:
+        if self._zone is None or self._zone.mode != "dialogue":
+            return False
+        source = self._source_rect(line)
+        text = " ".join(line.text.split())
+        return bool(
+            line.role == "speaker"
+            and text
+            and "\n" not in line.text
+            and len(text) <= 32
+            and source.width() <= self.width() * 0.55
+        )
 
     def _source_rect(self, line: OverlayLine) -> QRect:
         if self._zone is None:
@@ -803,10 +869,72 @@ class TranslationOverlay(QWidget):
             user32 = ctypes.windll.user32
             # Keep the overlay above borderless games without activating it.
             user32.SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010)
-            # Prevent supported Windows capture APIs from feeding the overlay back to OCR.
-            user32.SetWindowDisplayAffinity(hwnd, 0x00000011)
+            # WDA_NONE exposes translations to Display Capture/screen sharing. The
+            # default WDA_EXCLUDEFROMCAPTURE avoids feeding translations back to OCR.
+            user32.SetWindowDisplayAffinity(hwnd, self._windows_display_affinity())
         except (AttributeError, OSError, TypeError, ValueError):
             pass
+
+
+class ObsTranslationOutput(QWidget):
+    """Capture-safe chroma-key translation canvas for OBS Window Capture."""
+
+    closed = Signal()
+    CHROMA_COLOR = QColor(0, 255, 0)
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._zones: list[TranslationZone] = []
+        self._overlays: list[TranslationOverlay] = []
+        self._monitor_index = 0
+        self.setWindowTitle("OnScreenTL OBS Output")
+        self.setMinimumSize(640, 360)
+        self.resize(960, 540)
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
+
+    def configure(
+        self,
+        zones: list[TranslationZone],
+        overlays: list[TranslationOverlay],
+        monitor_index: int,
+    ) -> None:
+        self._zones = list(zones)
+        self._overlays = list(overlays)
+        self._monitor_index = monitor_index
+        self.update()
+
+    def paintEvent(self, event: object) -> None:
+        del event
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), self.CHROMA_COLOR)
+        screens = list(QGuiApplication.screens())
+        if not 0 <= self._monitor_index < len(screens):
+            return
+        screen_geometry = screens[self._monitor_index].geometry()
+        if screen_geometry.width() <= 0 or screen_geometry.height() <= 0:
+            return
+        x_scale = self.width() / screen_geometry.width()
+        y_scale = self.height() / screen_geometry.height()
+        for zone, overlay in zip(self._zones, self._overlays):
+            if (
+                zone.region.monitor_index != self._monitor_index
+                or not zone.enabled
+                or not overlay._display_enabled
+                or not overlay._lines
+            ):
+                continue
+            region = zone.region
+            target = QRect(
+                round((region.display_x - screen_geometry.left()) * x_scale),
+                round((region.display_y - screen_geometry.top()) * y_scale),
+                max(1, round(region.display_width * x_scale)),
+                max(1, round(region.display_height * y_scale)),
+            )
+            painter.drawPixmap(target, overlay.grab())
+
+    def closeEvent(self, event: object) -> None:
+        self.closed.emit()
+        event.accept()  # type: ignore[attr-defined]
 
 
 class SettingsDialog(QDialog):
@@ -874,6 +1002,22 @@ class SettingsDialog(QDialog):
         )
         grouping_layout.addWidget(self.grouping_slider, 1)
         grouping_layout.addWidget(self.grouping_value_label)
+        self.ignore_blue_names_checkbox = QCheckBox(
+            "Ignore blue/cyan character names"
+        )
+        self.ignore_blue_names_checkbox.setChecked(config.ignore_blue_names)
+        self.ignore_blue_names_checkbox.setToolTip(
+            "Skip OCR text whose detected glyphs are predominantly blue or cyan"
+        )
+        self.capture_visible_checkbox = QCheckBox(
+            "Visible in OBS Display Capture / screen sharing"
+        )
+        self.capture_visible_checkbox.setChecked(config.overlay_capture_visible)
+        self.capture_visible_checkbox.setToolTip(
+            "Allow Display Capture, screenshots, and screen sharing to see the live "
+            "translation overlay. This may reduce OCR stability if translated text "
+            "covers the original text."
+        )
 
         self._select_data(self.speed_combo, config.ocr_profile)
         self._select_data(self.translator_combo, config.translator)
@@ -886,13 +1030,17 @@ class SettingsDialog(QDialog):
         form.addRow("Dialogue scan", self.interval_spin)
         form.addRow("Menu / UI scan", self.ui_interval_spin)
         form.addRow("Grouping distance", grouping_widget)
+        form.addRow("Name filtering", self.ignore_blue_names_checkbox)
+        form.addRow("Screen capture", self.capture_visible_checkbox)
         layout.addWidget(card)
 
         note = QLabel(
             "OCR quality is remembered separately for each preset. Fast is recommended "
             "during gameplay. DeepL requires an API key; "
             "Google is keyless but may be rate-limited. Grouping distance affects "
-            "Auto and Paragraph / Chat modes."
+            "Auto and Paragraph / Chat modes. Blue-name filtering is useful for "
+            "games that render other players or characters in blue. Capture-visible "
+            "overlays work with OBS Display Capture but may be seen by OCR."
         )
         note.setObjectName("muted")
         note.setWordWrap(True)
@@ -920,6 +1068,8 @@ class SettingsDialog(QDialog):
         config.scan_interval_ms = self.interval_spin.value()
         config.ui_scan_interval_ms = self.ui_interval_spin.value()
         config.grouping_distance = self.grouping_slider.value()
+        config.ignore_blue_names = self.ignore_blue_names_checkbox.isChecked()
+        config.overlay_capture_visible = self.capture_visible_checkbox.isChecked()
 
     def _provider_changed(self) -> None:
         self.api_key_edit.setEnabled(self.translator_combo.currentData() == "deepl")
@@ -938,6 +1088,159 @@ class SettingsDialog(QDialog):
         combo.setCurrentIndex(index if index >= 0 else 0)
 
 
+class LatestTranslationDialog(QDialog):
+    correction_requested = Signal(int, str, str)
+    glossary_requested = Signal(str, str)
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._zone_index = -1
+        self._source = ""
+        self._original_translation = ""
+        self.setWindowTitle("Latest translation — OnScreenTL")
+        self.resize(680, 620)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(18, 18, 18, 18)
+        layout.setSpacing(10)
+        self.context_label = QLabel("Latest translation")
+        self.context_label.setObjectName("dialogTitle")
+        layout.addWidget(self.context_label)
+
+        source_label = QLabel("Source (select a term to copy it into the glossary)")
+        source_label.setObjectName("fieldLabel")
+        layout.addWidget(source_label)
+        self.source_view = QTextEdit()
+        self.source_view.setReadOnly(True)
+        self.source_view.setMaximumHeight(150)
+        layout.addWidget(self.source_view)
+
+        translation_label = QLabel("Corrected translation")
+        translation_label.setObjectName("fieldLabel")
+        layout.addWidget(translation_label)
+        self.translation_edit = QTextEdit()
+        self.translation_edit.setPlaceholderText("Edit the translation here")
+        layout.addWidget(self.translation_edit, 1)
+
+        correction_row = QHBoxLayout()
+        self.apply_correction_button = QPushButton("Apply correction")
+        self.reset_button = QPushButton("Reset")
+        correction_row.addWidget(self.apply_correction_button)
+        correction_row.addWidget(self.reset_button)
+        correction_row.addStretch()
+        layout.addLayout(correction_row)
+
+        glossary_card = QFrame()
+        glossary_card.setObjectName("card")
+        glossary_layout = QFormLayout(glossary_card)
+        glossary_layout.setContentsMargins(12, 12, 12, 12)
+        glossary_layout.setSpacing(8)
+        self.source_term_edit = QLineEdit()
+        self.source_term_edit.setPlaceholderText("Example: 通灵")
+        self.target_term_edit = QLineEdit()
+        self.target_term_edit.setPlaceholderText("Preferred translation")
+        self.save_glossary_button = QPushButton("Save glossary term")
+        glossary_layout.addRow("Source term", self.source_term_edit)
+        glossary_layout.addRow("Preferred term", self.target_term_edit)
+        glossary_layout.addRow("", self.save_glossary_button)
+        layout.addWidget(glossary_card)
+
+        self.status_label = QLabel(
+            "Corrections update the current overlay and are reused from the cache. "
+            "Glossary terms affect future matching text."
+        )
+        self.status_label.setObjectName("muted")
+        self.status_label.setWordWrap(True)
+        layout.addWidget(self.status_label)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons.rejected.connect(self.close)
+        layout.addWidget(buttons)
+
+        self.apply_correction_button.clicked.connect(self._request_correction)
+        self.reset_button.clicked.connect(self._reset_translation)
+        self.save_glossary_button.clicked.connect(self._request_glossary)
+        self.source_view.selectionChanged.connect(self._copy_source_selection)
+        self.translation_edit.selectionChanged.connect(self._copy_target_selection)
+
+    def set_latest(
+        self,
+        zone_index: int,
+        zone_name: str,
+        source: str,
+        translated: str,
+        target_name: str,
+        force: bool = False,
+    ) -> bool:
+        document = self.translation_edit.document()
+        if (
+            not force
+            and self.isVisible()
+            and document.isModified()
+            and (zone_index != self._zone_index or source != self._source)
+        ):
+            self.status_label.setText(
+                "A newer translation arrived. Your unsaved edit is being kept; "
+                "apply it or press Reset before loading another item."
+            )
+            return False
+        if not force and document.isModified():
+            return False
+        self._zone_index = zone_index
+        self._source = source
+        self._original_translation = translated
+        self.context_label.setText(f"{zone_name} — {target_name}")
+        self.source_view.setPlainText(source)
+        self.translation_edit.setPlainText(translated)
+        self.translation_edit.document().setModified(False)
+        self.status_label.setText(
+            "Edit the complete translation and apply it live, or select/type a term "
+            "to save a reusable glossary entry."
+        )
+        return True
+
+    def correction_saved(self, translated: str) -> None:
+        self._original_translation = translated
+        self.translation_edit.document().setModified(False)
+        self.status_label.setText("Correction saved and applied to the overlay.")
+
+    def glossary_saved(self, source_term: str, target_term: str) -> None:
+        self.status_label.setText(
+            f'Glossary saved: "{source_term}" → "{target_term}". '
+            "Matching translations will refresh automatically."
+        )
+
+    def _request_correction(self) -> None:
+        translated = self.translation_edit.toPlainText().strip()
+        if self._zone_index < 0 or not self._source.strip() or not translated:
+            self.status_label.setText("Source and corrected translation cannot be empty.")
+            return
+        self.correction_requested.emit(self._zone_index, self._source, translated)
+
+    def _request_glossary(self) -> None:
+        source_term = self.source_term_edit.text().strip()
+        target_term = self.target_term_edit.text().strip()
+        if not source_term or not target_term:
+            self.status_label.setText("Enter both the source term and preferred term.")
+            return
+        self.glossary_requested.emit(source_term, target_term)
+
+    def _reset_translation(self) -> None:
+        self.translation_edit.setPlainText(self._original_translation)
+        self.translation_edit.document().setModified(False)
+        self.status_label.setText("Edit reset to the last displayed translation.")
+
+    def _copy_source_selection(self) -> None:
+        selected = self.source_view.textCursor().selectedText().strip()
+        if selected:
+            self.source_term_edit.setText(selected)
+
+    def _copy_target_selection(self) -> None:
+        selected = self.translation_edit.textCursor().selectedText().strip()
+        if selected:
+            self.target_term_edit.setText(selected)
+
+
 class MainWindow(QMainWindow):
     def __init__(self, config: AppConfig) -> None:
         super().__init__()
@@ -952,12 +1255,23 @@ class MainWindow(QMainWindow):
         self.overlays: list[TranslationOverlay] = []
         self.area_editors: list[AreaEditor] = []
         self.preset_indicators: list[PresetIndicator] = []
+        self.obs_output: ObsTranslationOutput | None = None
         self._pending_replace_index: int | None = None
         self._opacity_save_timer = QTimer(self)
         self._opacity_save_timer.setSingleShot(True)
         self._opacity_save_timer.setInterval(250)
         self._opacity_save_timer.timeout.connect(self.config.save)
         self.latest_translation = ""
+        self._latest_zone_index = -1
+        self._latest_source = ""
+        self._latest_translated = ""
+        self._latest_lines: list[OverlayLine] = []
+        self._latest_dialog: LatestTranslationDialog | None = None
+        self._active_glossary_profile = (
+            "general"
+            if self.config.glossary_profile == "auto"
+            else self.config.glossary_profile
+        )
         self.setWindowTitle("OnScreenTL")
         self.setMinimumSize(700, 540)
         self.resize(780, 580)
@@ -983,7 +1297,18 @@ class MainWindow(QMainWindow):
         header.addStretch()
         self.latest_button = QPushButton("Latest")
         self.latest_button.setEnabled(False)
+        self.copy_screen_button = QPushButton("Copy screen")
+        self.copy_screen_button.setToolTip(
+            "Copy the selected game monitor with current translations included"
+        )
+        self.obs_output_button = QPushButton("OBS output")
+        self.obs_output_button.setCheckable(True)
+        self.obs_output_button.setToolTip(
+            "Open a chroma-key translation window for OBS Window Capture"
+        )
         self.settings_button = QPushButton("Settings")
+        header.addWidget(self.copy_screen_button)
+        header.addWidget(self.obs_output_button)
         header.addWidget(self.latest_button)
         header.addWidget(self.settings_button)
         layout.addLayout(header)
@@ -1038,6 +1363,24 @@ class MainWindow(QMainWindow):
         language_row.addWidget(self.target_language_combo, 1)
         zone_layout.addLayout(language_row)
 
+        glossary_row = QHBoxLayout()
+        glossary_label = QLabel("Game glossary")
+        glossary_label.setObjectName("fieldLabel")
+        self.glossary_profile_combo = QComboBox()
+        for label, value in GLOSSARY_PROFILE_CHOICES:
+            self.glossary_profile_combo.addItem(label, value)
+        self.glossary_profile_combo.setToolTip(
+            "Choose a game glossary manually or detect it from the foreground "
+            "window title and process name"
+        )
+        self.glossary_status_label = QLabel("General")
+        self.glossary_status_label.setObjectName("muted")
+        self.glossary_status_label.setMinimumWidth(112)
+        glossary_row.addWidget(glossary_label)
+        glossary_row.addWidget(self.glossary_profile_combo, 1)
+        glossary_row.addWidget(self.glossary_status_label)
+        zone_layout.addLayout(glossary_row)
+
         self.zone_table = QTableWidget(0, 4)
         self.zone_table.setObjectName("zoneTable")
         self.zone_table.setHorizontalHeaderLabels(("On", "Area name", "Mode", "Size"))
@@ -1072,7 +1415,8 @@ class MainWindow(QMainWindow):
         self.overlay_enabled_checkbox = QCheckBox("Show translation")
         self.overlay_enabled_checkbox.setChecked(self.config.overlay_enabled)
         self.overlay_enabled_checkbox.setToolTip(
-            "Hide or restore translation overlays without stopping translation"
+            "Hide or restore translation overlays. While stopped, this also "
+            "controls the area previews."
         )
         self.live_opacity_slider = QSlider(Qt.Orientation.Horizontal)
         self.live_opacity_slider.setRange(0, 80)
@@ -1123,6 +1467,8 @@ class MainWindow(QMainWindow):
         self.start_button.clicked.connect(self.start_translation)
         self.stop_button.clicked.connect(self.stop_translation)
         self.settings_button.clicked.connect(self.open_settings)
+        self.copy_screen_button.clicked.connect(self.copy_screen_with_translations)
+        self.obs_output_button.toggled.connect(self.toggle_obs_output)
         self.latest_button.clicked.connect(self.show_latest_translation)
         self.zone_table.currentCellChanged.connect(
             lambda row, _column, _old_row, _old_column: self._zone_selection_changed(row)
@@ -1130,6 +1476,9 @@ class MainWindow(QMainWindow):
         self.zone_table.itemChanged.connect(self._zone_item_changed)
         self.overlay_enabled_checkbox.toggled.connect(self._overlay_visibility_changed)
         self.live_opacity_slider.valueChanged.connect(self._overlay_opacity_changed)
+        self.glossary_profile_combo.currentIndexChanged.connect(
+            self._glossary_profile_selection_changed
+        )
         self.preset_combo.currentIndexChanged.connect(self._preset_changed)
         self.new_preset_button.clicked.connect(self._create_preset)
         self.rename_preset_button.clicked.connect(self._rename_preset)
@@ -1144,6 +1493,8 @@ class MainWindow(QMainWindow):
     def _load_config_into_ui(self) -> None:
         self._select_data(self.language_combo, self.config.source_language)
         self._select_data(self.target_language_combo, self.config.target_language)
+        self._select_data(self.glossary_profile_combo, self.config.glossary_profile)
+        self._update_glossary_status()
         self._refresh_preset_combo()
         self.live_opacity_slider.blockSignals(True)
         self.live_opacity_slider.setValue(self.config.overlay_background_opacity)
@@ -1248,22 +1599,208 @@ class MainWindow(QMainWindow):
             quality = self.config.ocr_profile.capitalize()
             self.status_label.setText(f"Settings saved — {quality} OCR, {provider} translation.")
 
+    def toggle_obs_output(self, enabled: bool) -> None:
+        if not enabled:
+            if self.obs_output is not None:
+                output = self.obs_output
+                self.obs_output = None
+                output.close()
+            self.status_label.setText("OBS output closed.")
+            return
+        if not self.config.zones:
+            self.obs_output_button.blockSignals(True)
+            self.obs_output_button.setChecked(False)
+            self.obs_output_button.blockSignals(False)
+            self.status_label.setText("Add a translation area before opening OBS output.")
+            return
+        if self.obs_output is None:
+            self.obs_output = ObsTranslationOutput()
+            self.obs_output.closed.connect(self._obs_output_closed)
+        self._refresh_obs_output()
+        self.obs_output.show()
+        self.obs_output.raise_()
+        self.status_label.setText(
+            "OBS output ready — add Window Capture, then apply a green Chroma Key."
+        )
+
+    def _obs_output_closed(self) -> None:
+        self.obs_output = None
+        self.obs_output_button.blockSignals(True)
+        self.obs_output_button.setChecked(False)
+        self.obs_output_button.blockSignals(False)
+
+    def _refresh_obs_output(self) -> None:
+        if self.obs_output is None or not self.config.zones:
+            return
+        selected = self.zone_table.currentRow()
+        if not 0 <= selected < len(self.config.zones):
+            selected = 0
+        monitor_index = self.config.zones[selected].region.monitor_index
+        self.obs_output.configure(self.config.zones, self.overlays, monitor_index)
+
+    def copy_screen_with_translations(self) -> None:
+        if not self.config.zones:
+            self.status_label.setText("Add a translation area before copying the screen.")
+            return
+        selected = self.zone_table.currentRow()
+        if not 0 <= selected < len(self.config.zones):
+            selected = 0
+        monitor_index = self.config.zones[selected].region.monitor_index
+        screens = list(QGuiApplication.screens())
+        if not 0 <= monitor_index < len(screens):
+            self.status_label.setText("The selected display is no longer connected.")
+            return
+        screen = screens[monitor_index]
+        screenshot = screen.grabWindow(0)
+        if screenshot.isNull():
+            self.status_label.setText("Windows could not capture the selected display.")
+            return
+
+        painter = QPainter(screenshot)
+        origin = screen.geometry().topLeft()
+        for zone, overlay in zip(self.config.zones, self.overlays):
+            if (
+                zone.region.monitor_index != monitor_index
+                or not zone.enabled
+                or not overlay._display_enabled
+                or not overlay._lines
+            ):
+                continue
+            painter.drawPixmap(overlay.geometry().topLeft() - origin, overlay.grab())
+        painter.end()
+        QGuiApplication.clipboard().setPixmap(screenshot)
+        self.status_label.setText(
+            "Screen copied with translations — paste it into chat or an image editor."
+        )
+
     def show_latest_translation(self) -> None:
         if not self.latest_translation:
             return
-        dialog = QDialog(self)
-        dialog.setWindowTitle("Latest translation — OnScreenTL")
-        dialog.resize(620, 420)
-        layout = QVBoxLayout(dialog)
-        layout.setContentsMargins(18, 18, 18, 18)
-        view = QTextEdit()
-        view.setReadOnly(True)
-        view.setPlainText(self.latest_translation)
-        layout.addWidget(view)
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
-        buttons.rejected.connect(dialog.reject)
-        layout.addWidget(buttons)
-        dialog.exec()
+        if self._latest_dialog is None:
+            self._latest_dialog = LatestTranslationDialog(self)
+            self._latest_dialog.correction_requested.connect(
+                self._apply_latest_correction
+            )
+            self._latest_dialog.glossary_requested.connect(self._save_glossary_term)
+        self._latest_dialog.set_latest(
+            self._latest_zone_index,
+            self._latest_zone_name(),
+            self._latest_source,
+            self._latest_translated,
+            self._target_language_name(),
+            force=not self._latest_dialog.isVisible(),
+        )
+        self._latest_dialog.show()
+        self._latest_dialog.raise_()
+        self._latest_dialog.activateWindow()
+
+    def _target_language_name(self) -> str:
+        return next(
+            (
+                label
+                for label, value in TARGET_LANGUAGES
+                if value == self.config.target_language
+            ),
+            "Translation",
+        )
+
+    def _latest_zone_name(self) -> str:
+        if 0 <= self._latest_zone_index < len(self.config.zones):
+            return self.config.zones[self._latest_zone_index].name
+        return f"Area {self._latest_zone_index + 1}"
+
+    def _format_latest_translation(self) -> str:
+        return (
+            f"{self._latest_zone_name()}\n\nSOURCE\n{self._latest_source}\n\n"
+            f"{self._target_language_name().upper()}\n{self._latest_translated}"
+        )
+
+    def _apply_latest_correction(
+        self,
+        zone_index: int,
+        source: str,
+        translated: str,
+    ) -> None:
+        cache = TranslationCache()
+        try:
+            cache.put_correction(
+                self.config.translator,
+                self.config.source_language,
+                self.config.target_language,
+                source,
+                translated,
+                self._current_glossary_profile(),
+            )
+        finally:
+            cache.close()
+
+        if zone_index == self._latest_zone_index and source == self._latest_source:
+            self._latest_translated = translated
+            if self._latest_lines:
+                left = min(line.box[0] for line in self._latest_lines)
+                top = min(line.box[1] for line in self._latest_lines)
+                right = max(line.box[2] for line in self._latest_lines)
+                bottom = max(line.box[3] for line in self._latest_lines)
+                self._latest_lines = [OverlayLine((left, top, right, bottom), translated)]
+                if 0 <= zone_index < len(self.overlays):
+                    self.overlays[zone_index].set_lines(self._latest_lines)
+            self.latest_translation = self._format_latest_translation()
+        if self._latest_dialog is not None:
+            self._latest_dialog.correction_saved(translated)
+        if self.worker is not None:
+            refresh = getattr(self.worker, "refresh_translation", None)
+            if callable(refresh):
+                refresh(zone_index)
+        self.status_label.setText("Translation correction saved and applied live.")
+
+    def _save_glossary_term(self, source_term: str, target_term: str) -> None:
+        cache = TranslationCache()
+        try:
+            cache.put_glossary(
+                self.config.source_language,
+                self.config.target_language,
+                source_term,
+                target_term,
+                self._current_glossary_profile(),
+            )
+        finally:
+            cache.close()
+        if self._latest_dialog is not None:
+            self._latest_dialog.glossary_saved(source_term, target_term)
+        if self.worker is not None:
+            refresh = getattr(self.worker, "refresh_translation", None)
+            if callable(refresh):
+                refresh()
+        self.status_label.setText("Glossary term saved; matching translations are refreshing.")
+
+    def _current_glossary_profile(self) -> str:
+        return (
+            self._active_glossary_profile
+            if self.config.glossary_profile == "auto"
+            else self.config.glossary_profile
+        )
+
+    def _update_glossary_status(self) -> None:
+        profile = self._current_glossary_profile()
+        name = "LOTM" if profile == "lotm" else "General"
+        prefix = "Detected" if self.config.glossary_profile == "auto" else "Using"
+        self.glossary_status_label.setText(f"{prefix}: {name}")
+
+    def _glossary_profile_selection_changed(self) -> None:
+        profile = str(self.glossary_profile_combo.currentData() or "general")
+        self.config.glossary_profile = profile
+        if profile != "auto":
+            self._active_glossary_profile = profile
+        self._update_glossary_status()
+        self.config.save()
+        if self.worker is not None:
+            setter = getattr(self.worker, "set_glossary_profile", None)
+            if callable(setter):
+                setter(profile)
+
+    def _glossary_profile_detected(self, profile: str) -> None:
+        self._active_glossary_profile = profile
+        self._update_glossary_status()
 
     def select_region(self) -> None:
         self._begin_selection(None)
@@ -1435,16 +1972,23 @@ class MainWindow(QMainWindow):
         self.live_opacity_value.setText(f"{self.config.overlay_background_opacity}%")
         for overlay in self.overlays:
             overlay.set_background_opacity(self.config.overlay_background_opacity)
+        self._refresh_obs_output()
         self._opacity_save_timer.start()
 
     def _overlay_visibility_changed(self, enabled: bool) -> None:
         self.config.overlay_enabled = bool(enabled)
         for zone, overlay in zip(self.config.zones, self.overlays):
             overlay.set_display_enabled(self.config.overlay_enabled and zone.enabled)
+        if self.worker is None:
+            for editor in self.area_editors:
+                editor.setVisible(self.config.overlay_enabled)
+                if self.config.overlay_enabled:
+                    editor.raise_()
         if enabled and self.worker is not None:
             self._show_preset_indicators()
         else:
             self._hide_preset_indicators()
+        self._refresh_obs_output()
         self._opacity_save_timer.start()
 
     def start_translation(self) -> None:
@@ -1469,6 +2013,9 @@ class MainWindow(QMainWindow):
         self.worker = TranslationWorker(worker_config)
         self.worker.status.connect(self.status_label.setText)
         self.worker.translated.connect(self._show_translation)
+        profile_signal = getattr(self.worker, "glossary_profile_changed", None)
+        if profile_signal is not None:
+            profile_signal.connect(self._glossary_profile_detected)
         self.worker.failed.connect(self._show_error)
         self.worker.finished.connect(self._worker_finished)
         self._set_settings_enabled(False)
@@ -1529,24 +2076,27 @@ class MainWindow(QMainWindow):
             return
         if 0 <= zone_index < len(self.overlays):
             self.overlays[zone_index].set_lines(lines)
+        self._refresh_obs_output()
         zone_name = (
             self.config.zones[zone_index].name
             if 0 <= zone_index < len(self.config.zones)
             else f"Area {zone_index + 1}"
         )
         if source or translated:
-            target_name = next(
-                (
-                    label
-                    for label, value in TARGET_LANGUAGES
-                    if value == self.config.target_language
-                ),
-                "Translation",
-            )
-            self.latest_translation = (
-                f"{zone_name}\n\nSOURCE\n{source}\n\n{target_name.upper()}\n{translated}"
-            )
+            self._latest_zone_index = zone_index
+            self._latest_source = source
+            self._latest_translated = translated
+            self._latest_lines = list(lines)
+            self.latest_translation = self._format_latest_translation()
             self.latest_button.setEnabled(True)
+            if self._latest_dialog is not None and self._latest_dialog.isVisible():
+                self._latest_dialog.set_latest(
+                    zone_index,
+                    zone_name,
+                    source,
+                    translated,
+                    self._target_language_name(),
+                )
 
     def _show_error(self, message: str) -> None:
         self.status_label.setText(message)
@@ -1582,17 +2132,23 @@ class MainWindow(QMainWindow):
     def _clear_overlays(self) -> None:
         for overlay in self.overlays:
             overlay.clear()
+        self._refresh_obs_output()
+
 
     def _save_ui_config(self) -> None:
         self.config.source_language = str(self.language_combo.currentData() or "japan")
         self.config.target_language = str(
             self.target_language_combo.currentData() or "en"
         )
+        self.config.glossary_profile = str(
+            self.glossary_profile_combo.currentData() or "general"
+        )
         self.config.save()
 
     def _set_settings_enabled(self, enabled: bool) -> None:
         self.language_combo.setEnabled(enabled)
         self.target_language_combo.setEnabled(enabled)
+        self.glossary_profile_combo.setEnabled(True)
         self.settings_button.setEnabled(enabled)
         self.select_button.setEnabled(True)
         self.preset_combo.setEnabled(True)
@@ -1682,9 +2238,14 @@ class MainWindow(QMainWindow):
         self.overlays = []
         for zone in self.config.zones:
             overlay = TranslationOverlay()
-            overlay.configure(zone, self.config.overlay_background_opacity)
+            overlay.configure(
+                zone,
+                self.config.overlay_background_opacity,
+                self.config.overlay_capture_visible,
+            )
             overlay.set_display_enabled(self.config.overlay_enabled and zone.enabled)
             self.overlays.append(overlay)
+        self._refresh_obs_output()
         self._rebuild_area_editors()
 
     def _rebuild_area_editors(self) -> None:
@@ -1699,8 +2260,9 @@ class MainWindow(QMainWindow):
                 lambda row: self.zone_table.setCurrentCell(row, 1)
             )
             self.area_editors.append(editor)
-            editor.show()
-            editor.raise_()
+            editor.setVisible(self.config.overlay_enabled)
+            if self.config.overlay_enabled:
+                editor.raise_()
 
     def _hide_area_editors(self) -> None:
         for editor in self.area_editors:
@@ -1758,7 +2320,9 @@ class MainWindow(QMainWindow):
             self.area_editors[index].commit(zones[index])
         if 0 <= index < len(self.overlays):
             self.overlays[index].configure(
-                zones[index], self.config.overlay_background_opacity
+                zones[index],
+                self.config.overlay_background_opacity,
+                self.config.overlay_capture_visible,
             )
         self._refresh_zone_list(index)
         self.status_label.setText(
@@ -1788,7 +2352,9 @@ class MainWindow(QMainWindow):
                 self.area_editors[index].commit(zones[index])
             if 0 <= index < len(self.overlays):
                 self.overlays[index].configure(
-                    zones[index], self.config.overlay_background_opacity
+                    zones[index],
+                    self.config.overlay_background_opacity,
+                    self.config.overlay_capture_visible,
                 )
 
     def _update_region_label(self) -> None:
@@ -1811,6 +2377,10 @@ class MainWindow(QMainWindow):
         if self.worker is not None:
             self.worker.stop()
             self.worker.wait(3000)
+        if self.obs_output is not None:
+            output = self.obs_output
+            self.obs_output = None
+            output.close()
         for overlay in self.overlays:
             overlay.close()
         event.accept()  # type: ignore[attr-defined]

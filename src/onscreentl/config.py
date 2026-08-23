@@ -21,16 +21,19 @@ def app_data_dir() -> Path:
 class AppConfig:
     source_language: str = "japan"
     target_language: str = "en"
+    glossary_profile: str = "general"
     display_mode: str = "auto"
     ocr_profile: str = "fast"
     overlay_scale: float = 0.65
     overlay_enabled: bool = True
     overlay_background_opacity: int = 28
+    overlay_capture_visible: bool = False
     translator: str = "google"
     deepl_api_key: str = ""
     scan_interval_ms: int = 350
     ui_scan_interval_ms: int = 700
     grouping_distance: int = 50
+    ignore_blue_names: bool = False
     change_threshold: float = 3.5
     min_confidence: float = 0.55
     zones: list[TranslationZone] = field(default_factory=list)
@@ -51,6 +54,11 @@ class AppConfig:
         config.target_language = str(data.get("target_language", config.target_language))
         if config.target_language not in {"en", "th"}:
             config.target_language = "en"
+        config.glossary_profile = str(
+            data.get("glossary_profile", config.glossary_profile)
+        )
+        if config.glossary_profile not in {"auto", "general", "lotm"}:
+            config.glossary_profile = "general"
         config.display_mode = str(data.get("display_mode", config.display_mode))
         if config.display_mode not in {"auto", "dialogue", "ui", "paragraph"}:
             config.display_mode = "auto"
@@ -61,6 +69,9 @@ class AppConfig:
         config.overlay_enabled = _bounded_bool(data.get("overlay_enabled"), True)
         config.overlay_background_opacity = _bounded_int(
             data.get("overlay_background_opacity"), 0, 80, 28
+        )
+        config.overlay_capture_visible = _bounded_bool(
+            data.get("overlay_capture_visible"), False
         )
         config.translator = str(data.get("translator", config.translator))
         config.deepl_api_key = str(data.get("deepl_api_key", ""))
@@ -76,6 +87,9 @@ class AppConfig:
         )
         config.grouping_distance = _bounded_int(
             data.get("grouping_distance"), 0, 100, 50
+        )
+        config.ignore_blue_names = _bounded_bool(
+            data.get("ignore_blue_names"), False
         )
         config.change_threshold = _bounded_float(data.get("change_threshold"), 0.1, 50.0, 3.5)
         config.min_confidence = _bounded_float(data.get("min_confidence"), 0.0, 1.0, 0.55)

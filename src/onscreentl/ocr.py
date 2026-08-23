@@ -42,7 +42,10 @@ class PaddleOcrEngine:
             use_doc_unwarping=False,
             use_textline_orientation=False,
             device="cpu",
-            cpu_threads=max(2, min(8, os.cpu_count() or 4)),
+            # Four inference threads keep games responsive on typical desktop
+            # CPUs. Paddle can otherwise occupy eight cores continuously when
+            # several large translation zones are active.
+            cpu_threads=max(2, min(4, os.cpu_count() or 4)),
         )
 
     def recognize(self, frame: np.ndarray) -> list[OcrLine]:

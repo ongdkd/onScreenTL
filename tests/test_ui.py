@@ -6,6 +6,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtWidgets import QApplication, QComboBox
 from PySide6.QtCore import QObject, QRect, Qt, Signal
+from PySide6.QtGui import QColor
 
 from onscreentl.config import AppConfig
 from onscreentl.models import CaptureRegion, OverlayLine, TranslationZone
@@ -33,23 +34,31 @@ def test_settings_keep_scan_intervals_and_grouping_distance() -> None:
         ui_scan_interval_ms=800,
         grouping_distance=35,
         overlay_background_opacity=61,
+        overlay_capture_visible=True,
+        ignore_blue_names=True,
     )
     dialog = SettingsDialog(config)
 
     assert dialog.interval_spin.value() == 250
     assert dialog.ui_interval_spin.value() == 800
     assert dialog.grouping_slider.value() == 35
+    assert dialog.ignore_blue_names_checkbox.isChecked()
+    assert dialog.capture_visible_checkbox.isChecked()
     assert not hasattr(dialog, "opacity_slider")
 
     dialog.interval_spin.setValue(300)
     dialog.ui_interval_spin.setValue(950)
     dialog.grouping_slider.setValue(75)
+    dialog.ignore_blue_names_checkbox.setChecked(False)
+    dialog.capture_visible_checkbox.setChecked(False)
     dialog.apply_to(config)
 
     assert config.scan_interval_ms == 300
     assert config.ui_scan_interval_ms == 950
     assert config.grouping_distance == 75
     assert config.overlay_background_opacity == 61
+    assert config.ignore_blue_names is False
+    assert config.overlay_capture_visible is False
     dialog.close()
 
 
@@ -126,6 +135,23 @@ def test_stopped_mode_shows_persistent_area_editor(monkeypatch) -> None:
     assert window.select_button.geometry().bottom() < window.zone_table.geometry().top()
     assert not hasattr(window, "replace_button")
     assert not hasattr(window, "preview_button")
+    window.close()
+
+
+def test_show_translation_controls_stopped_area_previews(monkeypatch) -> None:
+    window = _window(monkeypatch)
+    window.show()
+    _app().processEvents()
+    editor = window.area_editors[0]
+    assert editor.isVisible()
+
+    window.overlay_enabled_checkbox.setChecked(False)
+    _app().processEvents()
+    assert editor.isHidden()
+
+    window.overlay_enabled_checkbox.setChecked(True)
+    _app().processEvents()
+    assert editor.isVisible()
     window.close()
 
 
@@ -317,6 +343,7 @@ def test_arrow_preset_shortcuts_move_both_directions(monkeypatch) -> None:
     window.close()
 
 
+
 def test_overlay_opacity_stays_live_while_running(monkeypatch) -> None:
     window = _window(monkeypatch)
     window.worker = object()  # The live opacity control intentionally ignores the worker lock.
@@ -329,6 +356,21 @@ def test_overlay_opacity_stays_live_while_running(monkeypatch) -> None:
 
     window.worker = None
     window.close()
+
+
+def test_capture_visible_setting_selects_windows_display_affinity() -> None:
+    _app()
+    region = CaptureRegion(10, 20, 360, 120, 10, 20, 370, 140)
+    zone = TranslationZone(region, "dialogue", "Dialogue box")
+    overlay = ui_module.TranslationOverlay()
+
+    overlay.configure(zone, 28, capture_visible=True)
+    assert overlay._capture_visible is True
+    assert overlay._windows_display_affinity() == 0x00000000
+
+    overlay.set_capture_visible(False)
+    assert overlay._windows_display_affinity() == 0x00000011
+    overlay.close()
 
 
 def test_stop_immediately_clears_translation_overlays(monkeypatch) -> None:
@@ -451,4 +493,137 @@ def test_dense_overlay_labels_stay_separate_without_overlap(monkeypatch) -> None
         for other, _other_text in layout[index + 1 :]:
             assert not rectangle.intersects(other)
 
+    window.close()
+
+
+def test_dialogue_title_and_name_share_readable_nameplate(monkeypatch) -> None:
+    window = _window(monkeypatch)
+    overlay = window.overlays[0]
+    overlay.set_lines(
+        [
+            OverlayLine((150, 5, 210, 25), "Mr. 'Star'", "speaker"),
+            OverlayLine((155, 28, 205, 48), "ลีโอนาร์ด", "speaker"),
+            OverlayLine((20, 55, 340, 105), "นี่คือกัปตันของ Black Thorns…"),
+        ]
+    )
+
+    layout = overlay._layout_targets()
+
+    assert len(layout) == 2
+    assert layout[0][1] == "Mr. 'Star'\nลีโอนาร์ด"
+    assert layout[0][0].width() >= 120
+    assert not layout[0][0].intersects(layout[1][0])
+    window.close()
+
+
+def test_copy_screen_button_is_available(monkeypatch) -> None:
+    window = _window(monkeypatch)
+
+    assert window.copy_screen_button.text() == "Copy screen"
+    assert "translations" in window.copy_screen_button.toolTip()
+    window.close()
+
+
+def test_obs_output_opens_separate_capture_window(monkeypatch) -> None:
+    window = _window(monkeypatch)
+
+    window.obs_output_button.setChecked(True)
+
+    assert window.obs_output is not None
+    assert window.obs_output.windowTitle() == "OnScreenTL OBS Output"
+    assert window.obs_output.CHROMA_COLOR == QColor(0, 255, 0)
+    window.obs_output_button.setChecked(False)
+    assert window.obs_output is None
+    window.close()
+
+
+def test_latest_dialog_applies_correction_and_glossary_live(monkeypatch) -> None:
+    window = _window(monkeypatch)
+    saved: dict[str, tuple[object, ...]] = {}
+
+    class FakeCache:
+        def put_correction(self, *values: object) -> None:
+            saved["correction"] = values
+
+        def put_glossary(self, *values: object) -> None:
+            saved["glossary"] = values
+
+        def close(self) -> None:
+            pass
+
+    class FakeWorker:
+        refreshes: list[int | None] = []
+
+        def refresh_translation(self, zone_index: int | None = None) -> None:
+            self.refreshes.append(zone_index)
+
+    monkeypatch.setattr(ui_module, "TranslationCache", FakeCache)
+    worker = FakeWorker()
+    window.worker = worker
+    source = "通灵，要真正开始了。"
+    window._show_translation(
+        0,
+        [OverlayLine((10, 10, 300, 50), "Channeling is about to begin.")],
+        source,
+        "Channeling is about to begin.",
+    )
+    window.show_latest_translation()
+    dialog = window._latest_dialog
+    assert dialog is not None
+
+    corrected = "The spirit-channeling ritual is about to begin."
+    dialog.translation_edit.setPlainText(corrected)
+    dialog.apply_correction_button.click()
+
+    assert saved["correction"] == (
+        "google", "japan", "en", source, corrected, "general"
+    )
+    assert window.overlays[0]._lines[0].text == corrected
+    assert corrected in window.latest_translation
+    assert worker.refreshes == [0]
+
+    dialog.source_term_edit.setText("通灵")
+    dialog.target_term_edit.setText("spirit-channeling ritual")
+    dialog.save_glossary_button.click()
+
+    assert saved["glossary"] == (
+        "japan", "en", "通灵", "spirit-channeling ritual", "general"
+    )
+    assert worker.refreshes == [0, None]
+    window.worker = None
+    window.close()
+
+
+def test_game_glossary_can_switch_live_and_show_auto_detection(monkeypatch) -> None:
+    window = _window(monkeypatch)
+
+    class FakeWorker:
+        profiles: list[str] = []
+
+        def set_glossary_profile(self, profile: str) -> None:
+            self.profiles.append(profile)
+
+    worker = FakeWorker()
+    window.worker = worker
+    assert [
+        window.glossary_profile_combo.itemData(index)
+        for index in range(window.glossary_profile_combo.count())
+    ] == ["auto", "general", "lotm"]
+
+    window.glossary_profile_combo.setCurrentIndex(
+        window.glossary_profile_combo.findData("lotm")
+    )
+    assert window.config.glossary_profile == "lotm"
+    assert worker.profiles == ["lotm"]
+    assert window.glossary_status_label.text() == "Using: LOTM"
+
+    window.glossary_profile_combo.setCurrentIndex(
+        window.glossary_profile_combo.findData("auto")
+    )
+    window._glossary_profile_detected("lotm")
+    assert window.config.glossary_profile == "auto"
+    assert window.glossary_status_label.text() == "Detected: LOTM"
+    assert worker.profiles == ["lotm", "auto"]
+
+    window.worker = None
     window.close()

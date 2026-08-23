@@ -10,12 +10,17 @@ import numpy as np
 
 from onscreentl.capture import frame_difference
 from onscreentl.config import AppConfig
+from onscreentl.game_detection import profile_for_window_identity
+from onscreentl.glossaries import builtin_glossary
 from onscreentl.models import CaptureRegion, OcrLine, TranslationZone
 from onscreentl.ocr import contains_cjk, parse_paddle_v2, parse_paddle_v3
 from onscreentl.translation import TranslationCache
 from onscreentl.translation import Translator
 import onscreentl.translation as translation_module
 from onscreentl.worker import (
+    without_blue_name_lines,
+    without_dialogue_hud_lines,
+    complete_owned_lines,
     LatestFrameBuffer,
     PendingFrame,
     TranslationWorker,
@@ -24,6 +29,7 @@ from onscreentl.worker import (
     ocr_layout_matches,
     ocr_text_key,
     frame_needs_ocr,
+    translation_parallelism,
     zone_safety_refresh_seconds,
     zone_scan_interval_seconds,
 )
@@ -41,22 +47,28 @@ def test_config_round_trip(tmp_path: Path) -> None:
     config = AppConfig(
         source_language="ch",
         target_language="th",
+        glossary_profile="lotm",
         ocr_profile="balanced",
         scan_interval_ms=250,
         ui_scan_interval_ms=900,
         overlay_enabled=False,
         overlay_background_opacity=42,
+        overlay_capture_visible=True,
+        ignore_blue_names=True,
         zones=[TranslationZone(region, "dialogue", "Dialogue", False)],
     )
     config.save(path)
     loaded = AppConfig.load(path)
     assert loaded.source_language == "ch"
     assert loaded.target_language == "th"
+    assert loaded.glossary_profile == "lotm"
     assert loaded.ocr_profile == "balanced"
     assert loaded.scan_interval_ms == 250
     assert loaded.ui_scan_interval_ms == 900
     assert loaded.overlay_enabled is False
     assert loaded.overlay_background_opacity == 42
+    assert loaded.overlay_capture_visible is True
+    assert loaded.ignore_blue_names is True
     assert loaded.zones == config.zones
     assert loaded.zones[0].enabled is False
 
@@ -185,6 +197,22 @@ def test_latest_frame_buffer_replaces_waiting_frame_for_same_area() -> None:
     assert frames.pop_oldest() is None
 
 
+def test_latest_frame_buffer_prioritizes_dialogue_over_older_ui_work() -> None:
+    frames = LatestFrameBuffer()
+    menu = object()
+    dialogue = object()
+    frames.put(PendingFrame(0, 1, 1.0, menu, priority=1))
+    frames.put(PendingFrame(1, 1, 2.0, dialogue, priority=0))
+
+    assert frames.pop_oldest() == PendingFrame(1, 1, 2.0, dialogue, priority=0)
+    assert frames.pop_oldest() == PendingFrame(0, 1, 1.0, menu, priority=1)
+
+
+def test_translation_parallelism_is_bounded_by_provider() -> None:
+    assert translation_parallelism("google") == 1
+    assert translation_parallelism("deepl") == 2
+
+
 def test_ocr_keys_deduplicate_whitespace_and_small_box_jitter() -> None:
     region = CaptureRegion(0, 0, 100, 80, 0, 0, 100, 80)
     zone = TranslationZone(region, "dialogue")
@@ -259,6 +287,205 @@ def test_auto_keeps_short_menu_labels_separate() -> None:
     ]
 
     assert len(group_ocr_lines(lines, "auto", 50)) == 2
+
+
+
+def test_blue_name_filter_removes_name_and_nearby_title() -> None:
+    frame = np.zeros((120, 240, 3), dtype=np.uint8)
+    blue_name = OcrLine((40, 10, 160, 32), "费恩·坎贝尔", 0.99)
+    player_title = OcrLine((65, 34, 135, 50), "愚者的老乡", 0.99)
+    white_dialogue = OcrLine((20, 80, 220, 105), "继续前进", 0.99)
+    frame[10:32, 40:160] = (220, 170, 90)
+    frame[34:50, 65:135] = (175, 175, 175)
+    frame[80:105, 20:220] = (240, 240, 240)
+
+    assert without_blue_name_lines(
+        frame,
+        [blue_name, player_title, white_dialogue],
+    ) == [white_dialogue]
+
+
+def test_dialogue_joins_wrapped_sentence_before_translation() -> None:
+    zone = TranslationZone(
+        CaptureRegion(0, 0, 900, 160, 0, 0, 900, 160),
+        "dialogue",
+        "Dialogue",
+    )
+    worker = TranslationWorker(AppConfig(zones=[zone]))
+    lines = [
+        OcrLine((420, 8, 480, 32), "戴莉", 0.99),
+        OcrLine(
+            (30, 45, 870, 72),
+            "我不会粗暴地对待你，毕竟你不是敌人，那会让你不太舒服、感觉疼痛，甚至",
+            0.99,
+        ),
+        OcrLine((350, 78, 550, 105), "留下后遗症。", 0.99),
+    ]
+
+    body = (
+        "我不会粗暴地对待你，毕竟你不是敌人，那会让你不太舒服、感觉疼痛，"
+        "甚至留下后遗症。"
+    )
+
+    class FakeTranslator:
+        calls: list[str] = []
+
+        def translate(self, text: str) -> str:
+            self.calls.append(text)
+            return "Daly" if text == "戴莉" else "I will not treat you roughly."
+
+    translator = FakeTranslator()
+    payload = worker._translate_lines(zone, lines, translator)
+
+    assert translator.calls == ["戴莉", body]
+    assert payload.source == f"戴莉\n{body}"
+    assert [line.text for line in payload.overlay] == [
+        "Daly",
+        "I will not treat you roughly.",
+    ]
+    assert payload.overlay[0].box == lines[0].box
+    assert payload.overlay[1].box == (30, 45, 870, 105)
+
+
+def test_dialogue_separates_quoted_lotm_speaker_title() -> None:
+    zone = TranslationZone(
+        CaptureRegion(0, 0, 900, 140, 0, 0, 900, 140),
+        "dialogue",
+        "Dialogue",
+    )
+    worker = TranslationWorker(AppConfig(zones=[zone]))
+    speaker = "“星星”先生伦纳德"
+    body = "有可能，现在你来到现实，加上邪神污染的影响，嫁接的力量很可能受到干扰。"
+    lines = [
+        OcrLine((300, 8, 600, 34), speaker, 0.99),
+        OcrLine((30, 48, 870, 82), body, 0.99),
+    ]
+
+    class FakeTranslator:
+        calls: list[str] = []
+
+        def translate(self, text: str) -> str:
+            self.calls.append(text)
+            if text == speaker:
+                return "Mr. 'Star' ลีโอนาร์ด"
+            return "เป็นไปได้ว่า พลังแห่งการต่อกิ่งอาจถูกรบกวน"
+
+    translator = FakeTranslator()
+    payload = worker._translate_lines(zone, lines, translator)
+
+    assert translator.calls == [speaker, body]
+    assert [line.text for line in payload.overlay] == [
+        "Mr. 'Star' ลีโอนาร์ด",
+        "เป็นไปได้ว่า พลังแห่งการต่อกิ่งอาจถูกรบกวน",
+    ]
+    assert [line.box for line in payload.overlay] == [lines[0].box, lines[1].box]
+
+
+def test_dialogue_separates_stacked_title_name_and_body() -> None:
+    zone = TranslationZone(
+        CaptureRegion(0, 0, 900, 160, 0, 0, 900, 160),
+        "dialogue",
+        "Dialogue",
+    )
+    worker = TranslationWorker(AppConfig(zones=[zone]))
+    title = "“星星”先生"
+    name = "伦纳德"
+    body = "这位就是黑荆棘的队长………"
+    lines = [
+        OcrLine((370, 8, 530, 32), title, 0.99),
+        OcrLine((400, 38, 500, 62), name, 0.99),
+        OcrLine((80, 72, 820, 108), body, 0.99),
+    ]
+    translations = {
+        title: "Mr. 'Star'",
+        name: "ลีโอนาร์ด",
+        body: "นี่คือกัปตันของ Black Thorns…",
+    }
+
+    class FakeTranslator:
+        calls: list[str] = []
+
+        def translate(self, text: str) -> str:
+            self.calls.append(text)
+            return translations[text]
+
+    translator = FakeTranslator()
+    payload = worker._translate_lines(zone, lines, translator)
+
+    assert translator.calls == [title, name, body]
+    assert payload.source == f"{title}\n{name}\n{body}"
+    assert [line.text for line in payload.overlay] == list(translations.values())
+    assert [line.box for line in payload.overlay] == [line.box for line in lines]
+    assert [line.role for line in payload.overlay] == ["speaker", "speaker", "text"]
+
+
+def test_numeric_hud_distance_is_not_treated_as_dialogue_speaker() -> None:
+    zone = TranslationZone(
+        CaptureRegion(0, 0, 832, 291, 0, 0, 832, 291),
+        "dialogue",
+        "Dialogue",
+    )
+    worker = TranslationWorker(AppConfig(zones=[zone]))
+    distance = "319米"
+    hud_label = "灵视"
+    lines = [
+        OcrLine((90, 90, 155, 116), distance, 0.99),
+        OcrLine((100, 210, 150, 236), hud_label, 0.99),
+    ]
+
+    class FakeTranslator:
+        def translate(self, text: str) -> str:
+            return {distance: "319 เมตร", hud_label: "เนตรวิญญาณ"}[text]
+
+    payload = worker._translate_lines(zone, lines, FakeTranslator())
+
+    assert [line.role for line in payload.overlay] == ["text", "text"]
+    assert all("\n" not in line.text for line in payload.overlay)
+    assert without_dialogue_hud_lines(lines) == []
+
+
+def test_auto_groups_close_quest_title_and_objective() -> None:
+    lines = [
+        OcrLine((20, 10, 210, 30), "时代的浪潮 主线", 0.99),
+        OcrLine((28, 40, 220, 60), "再和报童聊聊", 0.99),
+    ]
+
+    groups = group_ocr_lines(lines, "auto", 50)
+
+    assert [[line.text for line in group] for group in groups] == [
+        ["时代的浪潮 主线", "再和报童聊聊"]
+    ]
+
+
+def test_clipped_edge_fragments_are_not_translated() -> None:
+    region = CaptureRegion(0, 0, 200, 100, 0, 0, 200, 100)
+    zones = [TranslationZone(region, "dialogue")]
+    lines = [
+        OcrLine((0, 20, 18, 42), "行。", 0.99),
+        OcrLine((12, 48, 188, 72), "完整的句子。", 0.99),
+    ]
+
+    assert complete_owned_lines(zones, 0, lines, 200, 100) == [lines[1]]
+
+
+def test_smallest_overlapping_zone_owns_fully_covered_text() -> None:
+    large = TranslationZone(
+        CaptureRegion(0, 0, 400, 240, 0, 0, 400, 240),
+        "auto",
+        "Large",
+    )
+    small = TranslationZone(
+        CaptureRegion(100, 50, 200, 100, 100, 50, 300, 150),
+        "dialogue",
+        "Quest",
+    )
+    large_line = OcrLine((130, 80, 270, 110), "完全覆盖的任务文本", 0.99)
+    small_line = OcrLine((30, 30, 170, 60), "完全覆盖的任务文本", 0.99)
+
+    assert complete_owned_lines([large, small], 0, [large_line], 400, 240) == []
+    assert complete_owned_lines([large, small], 1, [small_line], 200, 100) == [
+        small_line
+    ]
 
 
 def test_pipeline_does_not_retranslate_unchanged_ocr_text() -> None:
@@ -450,3 +677,270 @@ def test_translation_cache_is_separate_for_each_target_language(tmp_path: Path) 
     assert english_calls == 1
     assert thai_calls == 1
     cache.close()
+
+
+def test_google_cache_misses_are_serialized_and_deduplicated(tmp_path: Path) -> None:
+    translator = Translator(
+        "google",
+        "ch",
+        cache=TranslationCache(tmp_path / "serialized.sqlite3"),
+    )
+    translator.GOOGLE_REQUEST_INTERVAL_SECONDS = 0
+    calls = 0
+
+    def fake_google(_text: str) -> str:
+        nonlocal calls
+        calls += 1
+        time.sleep(0.02)
+        return "Hello"
+
+    translator._translate_google = fake_google
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(translator.translate, ["你好", "你好"]))
+
+    assert results == ["Hello", "Hello"]
+    assert calls == 1
+    translator.close()
+
+
+def test_deepl_allows_two_different_cache_misses_in_parallel(tmp_path: Path) -> None:
+    translator = Translator(
+        "deepl",
+        "ch",
+        deepl_api_key="test-key",
+        cache=TranslationCache(tmp_path / "deepl-parallel.sqlite3"),
+    )
+    barrier = threading.Barrier(2)
+    state_lock = threading.Lock()
+    active = 0
+    peak = 0
+
+    def fake_deepl(text: str) -> str:
+        nonlocal active, peak
+        with state_lock:
+            active += 1
+            peak = max(peak, active)
+        try:
+            barrier.wait(timeout=0.5)
+            return f"translated:{text}"
+        finally:
+            with state_lock:
+                active -= 1
+
+    translator._translate_deepl = fake_deepl
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(translator.translate, ["甲", "乙"]))
+
+    assert results == ["translated:甲", "translated:乙"]
+    assert peak == 2
+    translator.close()
+
+
+def test_deepl_duplicate_cache_misses_are_still_deduplicated(tmp_path: Path) -> None:
+    translator = Translator(
+        "deepl",
+        "ch",
+        deepl_api_key="test-key",
+        cache=TranslationCache(tmp_path / "deepl-deduplicated.sqlite3"),
+    )
+    calls = 0
+
+    def fake_deepl(_text: str) -> str:
+        nonlocal calls
+        calls += 1
+        time.sleep(0.02)
+        return "translated"
+
+    translator._translate_deepl = fake_deepl
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(translator.translate, ["甲", "甲"]))
+
+    assert results == ["translated", "translated"]
+    assert calls == 1
+    translator.close()
+
+
+def test_google_429_opens_circuit_without_more_requests(tmp_path: Path) -> None:
+    translator = Translator(
+        "google",
+        "ch",
+        cache=TranslationCache(tmp_path / "retry.sqlite3"),
+    )
+    translator.GOOGLE_REQUEST_INTERVAL_SECONDS = 0
+    translator.GOOGLE_RATE_LIMIT_BACKOFF_SECONDS = 30
+    calls = 0
+
+    def rate_limited(_text: str) -> str:
+        nonlocal calls
+        calls += 1
+        raise translation_module._RateLimitError(0)
+
+    translator._translate_google = rate_limited
+
+    messages = []
+    for _ in range(2):
+        try:
+            translator.translate("你好")
+        except translation_module.TranslationError as exc:
+            messages.append(str(exc))
+
+    assert calls == 1
+    assert len(messages) == 2
+    assert "paused" in messages[0]
+    assert "cached translations still work" in messages[1]
+    translator.close()
+
+
+def test_glossary_support_keeps_legacy_cache_entries(tmp_path: Path) -> None:
+    cache = TranslationCache(tmp_path / "legacy-cache.sqlite3")
+    source = "你好"
+    legacy_key = translation_module.hashlib.sha256(
+        f"google\0ch\0en\0{source}".encode("utf-8")
+    ).hexdigest()
+    cache.put(legacy_key, "Hello from the existing cache")
+    translator = Translator("google", "ch", target_language="en", cache=cache)
+
+    def unexpected_network(_text: str) -> str:
+        raise AssertionError("legacy cache entry should be reused")
+
+    translator._translate_google = unexpected_network
+
+    assert translator.translate(source) == "Hello from the existing cache"
+    translator.close()
+
+
+def test_manual_correction_overrides_provider_and_cache(tmp_path: Path) -> None:
+    cache = TranslationCache(tmp_path / "correction.sqlite3")
+    cache.put_correction("google", "ch", "th", "通灵，要真正开始了。", "พิธีสื่อวิญญาณกำลังจะเริ่มขึ้นจริง ๆ แล้ว")
+    translator = Translator("google", "ch", target_language="th", cache=cache)
+    calls = 0
+
+    def fake_google(_text: str) -> str:
+        nonlocal calls
+        calls += 1
+        return "wrong"
+
+    translator._translate_google = fake_google
+
+    assert translator.translate("通灵，要真正开始了。") == "พิธีสื่อวิญญาณกำลังจะเริ่มขึ้นจริง ๆ แล้ว"
+    assert calls == 0
+    translator.close()
+
+
+def test_glossary_term_is_protected_during_translation(tmp_path: Path) -> None:
+    cache = TranslationCache(tmp_path / "glossary.sqlite3")
+    cache.put_glossary("ch", "th", "通灵", "พิธีสื่อวิญญาณ")
+    translator = Translator("google", "ch", target_language="th", cache=cache)
+    translator.GOOGLE_REQUEST_INTERVAL_SECONDS = 0
+    captured: list[str] = []
+
+    def fake_google(text: str) -> str:
+        captured.append(text)
+        return "ZXOSTL0XZ กำลังจะเริ่มขึ้นแล้ว"
+
+    translator._translate_google = fake_google
+
+    assert translator.translate("通灵，要真正开始了。") == "พิธีสื่อวิญญาณกำลังจะเริ่มขึ้นแล้ว"
+    assert captured == ["ZXOSTL0XZ，要真正开始了。"]
+    translator.close()
+
+
+def test_thai_output_uses_preferred_honorifics_and_clean_punctuation() -> None:
+    cleaned = translation_module._normalize_translated_text(
+        "นาย ดันน์ ได้เชิญ เหยี่ยวราตรี ; เรื่องนี้ — แปลกมาก\nนาง ดาลี",
+        "th",
+        ["ดันน์", "เหยี่ยวราตรี", "ดาลี"],
+    )
+
+    assert cleaned == (
+        "Mr. ดันน์ได้เชิญเหยี่ยวราตรี เรื่องนี้ แปลกมาก\nMs. ดาลี"
+    )
+
+
+def test_longer_lotm_phrase_prevents_true_god_substring_match(
+    tmp_path: Path,
+) -> None:
+    translator = Translator(
+        "google",
+        "ch",
+        target_language="th",
+        glossary_profile="lotm",
+        cache=TranslationCache(tmp_path / "longest-lotm-term.sqlite3"),
+    )
+    translator.GOOGLE_REQUEST_INTERVAL_SECONDS = 0
+    captured: list[str] = []
+
+    def fake_google(text: str) -> str:
+        captured.append(text)
+        return "ZXOSTL0XZ"
+
+    translator._translate_google = fake_google
+
+    assert translator.translate("真神奇啊") == "ช่างน่าอัศจรรย์จริง ๆ"
+    assert captured == ["ZXOSTL0XZ"]
+    translator.close()
+
+
+def test_lotm_builtin_glossary_has_english_and_thai_lore_terms() -> None:
+    english = dict(builtin_glossary("lotm", "en"))
+    thai = dict(builtin_glossary("lotm", "th"))
+
+    assert english["克莱恩·莫雷蒂"] == "Klein Moretti"
+    assert english["非凡者"] == "Beyonder"
+    assert english["秘偶大师"] == "Marionettist"
+    assert english["源堡"] == "Sefirah Castle"
+    assert thai["克莱恩·莫雷蒂"] == "ไคลน์ โมเร็ตติ"
+    assert thai["通灵"] == "พิธีสื่อวิญญาณ"
+    assert thai["秘偶大师"] == "ปรมาจารย์หุ่นเชิด"
+    assert thai["线索"] == "เบาะแส"
+    assert thai["安提哥努斯笔记"] == "สมุดบันทึกแอนติโกนัส"
+    assert thai["转运仪式"] == "พิธีเปลี่ยนดวงชะตา"
+    assert thai["灰雾空间"] == "มิติหมอกสีเทา"
+    assert thai["真神奇啊"] == "ช่างน่าอัศจรรย์จริง ๆ"
+    assert english["“星星”先生伦纳德"] == "Mr. 'Star' Leonard"
+    assert thai["“星星”先生伦纳德"] == "Mr. 'Star' ลีโอนาร์ด"
+    assert thai["伦纳德"] == "ลีโอนาร์ด"
+    assert thai["邪神污染"] == "มลทินจากเทพชั่วร้าย"
+    assert thai["污染"] == "มลทิน"
+    assert thai["嫁接的力量"] == "พลังแห่งการต่อกิ่ง"
+    assert len(english) >= 100
+    assert len(thai) >= 100
+
+
+def test_lotm_custom_glossary_overrides_builtin_without_leaking_to_general(
+    tmp_path: Path,
+) -> None:
+    cache = TranslationCache(tmp_path / "profiled-glossary.sqlite3")
+    cache.put_glossary("ch", "th", "通灵", "การเข้าทรง", "lotm")
+
+    lotm = dict(cache.glossary_entries("ch", "th", "lotm"))
+    general = dict(cache.glossary_entries("ch", "th", "general"))
+
+    assert lotm["通灵"] == "การเข้าทรง"
+    assert "克莱恩·莫雷蒂" in lotm
+    assert "通灵" not in general
+    cache.close()
+
+
+def test_manual_corrections_are_scoped_to_game_profile(tmp_path: Path) -> None:
+    cache = TranslationCache(tmp_path / "profiled-corrections.sqlite3")
+    source = "通灵，要真正开始了。"
+    cache.put_correction(
+        "google",
+        "ch",
+        "th",
+        source,
+        "พิธีสื่อวิญญาณกำลังจะเริ่มขึ้นแล้ว",
+        "lotm",
+    )
+
+    assert cache.get_correction("google", "ch", "th", source, "lotm") is not None
+    assert cache.get_correction("google", "ch", "th", source, "general") is None
+    cache.close()
+
+
+def test_game_profile_detection_recognizes_lotm_title_and_process() -> None:
+    assert profile_for_window_identity("Lord of Mysteries") == "lotm"
+    assert profile_for_window_identity("诡秘之主", "game.exe") == "lotm"
+    assert profile_for_window_identity("Untitled", "LOTM.exe") == "lotm"
+    assert profile_for_window_identity("Another game", "game.exe") == "general"
