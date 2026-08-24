@@ -133,9 +133,42 @@ def test_stopped_mode_shows_persistent_area_editor(monkeypatch) -> None:
     assert editor.undo_button.text() == "Undo"
     assert editor.remove_button.text() == "Remove"
     assert window.select_button.text() == "+ Add area"
+    assert window.detect_areas_button.text() == "Detect areas"
     assert window.select_button.geometry().bottom() < window.zone_table.geometry().top()
     assert not hasattr(window, "replace_button")
     assert not hasattr(window, "preview_button")
+    window.close()
+
+
+def test_detected_areas_replace_current_preset_after_confirmation(monkeypatch) -> None:
+    window = _window(monkeypatch)
+    first = TranslationZone(
+        CaptureRegion(40, 60, 400, 120, 40, 60, 440, 180),
+        "dialogue",
+        "Detected dialogue 1",
+    )
+    second = TranslationZone(
+        CaptureRegion(50, 240, 220, 90, 50, 240, 270, 330),
+        "ui",
+        "Detected UI 1",
+    )
+    monkeypatch.setattr(
+        ui_module.QMessageBox,
+        "question",
+        lambda *args, **kwargs: ui_module.QMessageBox.StandardButton.Yes,
+    )
+    monkeypatch.setattr(
+        ui_module.QMessageBox,
+        "information",
+        lambda *args, **kwargs: None,
+    )
+
+    window._area_detection_ready([first, second])
+
+    assert window.config.zones == [first, second]
+    assert window.zone_table.rowCount() == 2
+    assert len(window.area_editors) == 2
+    assert window.config.auto_game_enabled is False
     window.close()
 
 

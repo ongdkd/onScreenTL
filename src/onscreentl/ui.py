@@ -3,7 +3,7 @@ from __future__ import annotations
 import ctypes
 from dataclasses import dataclass, replace
 
-from PySide6.QtCore import QPoint, QRect, QTimer, Qt, Signal
+from PySide6.QtCore import QPoint, QRect, QThread, QTimer, Qt, Signal
 from PySide6.QtGui import QBrush, QColor, QFont, QGuiApplication, QPainter, QPen, QScreen
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -30,10 +30,13 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .area_detection import propose_translation_areas, suggestions_to_zones
+from .capture import ScreenCapture
 from .config import AppConfig
 from .game_detection import GameWindow, find_game_window, list_game_windows
 from .glossaries import GLOSSARY_PROFILE_CHOICES
 from .models import CaptureRegion, OverlayLine, TranslationZone
+from .ocr import PaddleOcrEngine
 from .translation import TranslationCache
 from .worker import TranslationWorker
 
@@ -55,6 +58,68 @@ MODE_CHOICES = (
     ("Menu / UI", "ui"),
     ("Paragraph / Chat", "paragraph"),
 )
+
+
+class AreaDetectionWorker(QThread):
+    """Capture once and propose local OCR-based areas away from the UI thread."""
+
+    captured = Signal()
+    status = Signal(str)
+    detected = Signal(object)
+    failed = Signal(str)
+
+    def __init__(
+        self,
+        region: CaptureRegion,
+        language: str,
+        min_confidence: float,
+        ocr_profile: str,
+    ) -> None:
+        super().__init__()
+        self.region = region
+        self.language = language
+        self.min_confidence = min_confidence
+        self.ocr_profile = ocr_profile
+
+    def run(self) -> None:
+        capture: ScreenCapture | None = None
+        try:
+            self.status.emit("Capturing the game screen once...")
+            capture = ScreenCapture(self.region.monitor_index)
+            frame = capture.grab(self.region.capture_tuple)
+            if frame is None or frame.size == 0:
+                raise RuntimeError("Windows could not capture the selected game display.")
+            capture.close()
+            capture = None
+            self.captured.emit()
+            if self.isInterruptionRequested():
+                return
+            self.status.emit("Loading OCR and detecting translation areas...")
+            ocr = PaddleOcrEngine(
+                self.language,
+                self.min_confidence,
+                self.ocr_profile,
+            )
+            lines = ocr.recognize(frame)
+            if self.isInterruptionRequested():
+                return
+            suggestions = propose_translation_areas(
+                lines,
+                frame.shape[1],
+                frame.shape[0],
+            )
+            zones = suggestions_to_zones(
+                suggestions,
+                self.region,
+                frame.shape[1],
+                frame.shape[0],
+            )
+            self.detected.emit(zones)
+        except Exception as error:
+            self.failed.emit(str(error))
+        finally:
+            if capture is not None:
+                capture.close()
 
 
 class RegionSelector(QWidget):
@@ -1247,6 +1312,8 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.config = config
         self.worker: TranslationWorker | None = None
+        self.area_detection_worker: AreaDetectionWorker | None = None
+        self._area_detection_was_visible = False
         self._stopping = False
         self._selection_after_stop_requested = False
         self._selection_after_stop_index: int | None = None
@@ -1327,11 +1394,16 @@ class MainWindow(QMainWindow):
         zone_header.addWidget(zone_hint)
         self.select_button = QPushButton("+ Add area")
         self.select_button.setToolTip("Draw a new translation area on any display")
+        self.detect_areas_button = QPushButton("Detect areas")
+        self.detect_areas_button.setToolTip(
+            "Capture once and suggest local OCR-based translation areas"
+        )
         self.auto_game_button = QPushButton("Use game window")
         self.auto_game_button.setToolTip(
             "Choose a running game and automatically translate its whole window"
         )
         zone_header.addWidget(self.auto_game_button)
+        zone_header.addWidget(self.detect_areas_button)
         zone_header.addWidget(self.select_button)
         zone_layout.addLayout(zone_header)
 
@@ -1470,6 +1542,7 @@ class MainWindow(QMainWindow):
 
         self.setCentralWidget(root)
         self.select_button.clicked.connect(self.select_region)
+        self.detect_areas_button.clicked.connect(self.detect_areas)
         self.auto_game_button.clicked.connect(self.select_game_window)
         self.start_button.clicked.connect(self.start_translation)
         self.stop_button.clicked.connect(self.stop_translation)
@@ -1808,6 +1881,173 @@ class MainWindow(QMainWindow):
     def _glossary_profile_detected(self, profile: str) -> None:
         self._active_glossary_profile = profile
         self._update_glossary_status()
+
+    def detect_areas(self) -> None:
+        if self.worker is not None:
+            QMessageBox.information(
+                self,
+                "Translation is running",
+                "Stop translation before detecting new areas.",
+            )
+            return
+        if self.area_detection_worker is not None:
+            return
+        region = self._area_detection_source_region()
+        if region is None:
+            QMessageBox.information(
+                self,
+                "Display unavailable",
+                "Open the game and select its window or an area on the correct display.",
+            )
+            return
+
+        self._save_all_area_editor_changes()
+        self._hide_area_editors()
+        self._area_detection_was_visible = self.isVisible()
+        self._set_area_detection_busy(True)
+        worker = AreaDetectionWorker(
+            region,
+            str(self.language_combo.currentData() or self.config.source_language),
+            self.config.min_confidence,
+            self.config.ocr_profile,
+        )
+        self.area_detection_worker = worker
+        worker.status.connect(self.status_label.setText)
+        worker.captured.connect(self._area_detection_captured)
+        worker.detected.connect(self._area_detection_ready)
+        worker.failed.connect(self._area_detection_failed)
+        worker.finished.connect(self._area_detection_finished)
+        self.status_label.setText("Preparing one local screen scan...")
+        if self._area_detection_was_visible:
+            self.hide()
+        QTimer.singleShot(180, worker.start)
+
+    def _area_detection_source_region(self) -> CaptureRegion | None:
+        if self.config.auto_game_enabled:
+            target = find_game_window(
+                list_game_windows(),
+                self.config.auto_game_executable,
+                self.config.auto_game_title,
+            )
+            if target is None:
+                return None
+            left, top, right, bottom = target.client_rect
+            return capture_region_from_display_rect(
+                QRect(left, top, right - left, bottom - top)
+            )
+
+        screens = list(QGuiApplication.screens())
+        if not screens:
+            return None
+        monitor_index: int | None = None
+        selected = self.zone_table.currentRow()
+        if 0 <= selected < len(self.config.zones):
+            candidate = self.config.zones[selected].region.monitor_index
+            if 0 <= candidate < len(screens):
+                monitor_index = candidate
+        if monitor_index is None and len(screens) > 1:
+            labels = [
+                f"Display {index + 1} — {screen.geometry().width()} × "
+                f"{screen.geometry().height()}"
+                for index, screen in enumerate(screens)
+            ]
+            label, accepted = QInputDialog.getItem(
+                self,
+                "Detect translation areas",
+                "Game display",
+                labels,
+                0,
+                False,
+            )
+            if not accepted:
+                return None
+            monitor_index = labels.index(label)
+        if monitor_index is None:
+            screen = QGuiApplication.screenAt(self.frameGeometry().center())
+            try:
+                monitor_index = screens.index(screen) if screen is not None else 0
+            except ValueError:
+                monitor_index = 0
+        return capture_region_from_display_rect(QRect(screens[monitor_index].geometry()))
+
+    def _area_detection_captured(self) -> None:
+        if self._area_detection_was_visible and self.isHidden():
+            self.show()
+            self.raise_()
+            self.activateWindow()
+        self.status_label.setText("Analyzing the captured screen locally with OCR...")
+
+    def _area_detection_ready(self, zones: list[TranslationZone]) -> None:
+        self._area_detection_captured()
+        if not zones:
+            self._rebuild_area_editors()
+            QMessageBox.information(
+                self,
+                "No translation areas detected",
+                "No complete Japanese or Chinese text groups were found. Show the "
+                "dialogue or menu you want to translate, then try again.",
+            )
+            self.status_label.setText("No translation areas detected.")
+            return
+        if self.config.zones:
+            answer = QMessageBox.question(
+                self,
+                "Replace current areas?",
+                f"Detected {len(zones)} suggested area(s). Replace the "
+                f"{len(self.config.zones)} area(s) in this preset?",
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                self._rebuild_area_editors()
+                self.status_label.setText("Detected areas were not applied.")
+                return
+
+        self.config.auto_game_enabled = False
+        self.config.zones = list(zones)
+        self._save_ui_config()
+        self._refresh_zone_list(0)
+        self._rebuild_overlays()
+        self.status_label.setText(
+            f"Detected {len(zones)} suggested area(s). Review the dashed boxes before Start."
+        )
+        QMessageBox.information(
+            self,
+            "Translation areas detected",
+            f"Created {len(zones)} editable suggestion(s). Drag or resize the dashed "
+            "boxes, remove unwanted areas, and change a mode if needed before Start.",
+        )
+
+    def _area_detection_failed(self, message: str) -> None:
+        self._area_detection_captured()
+        self._rebuild_area_editors()
+        self.status_label.setText(f"Area detection failed: {message}")
+        QMessageBox.warning(self, "Area detection failed", message)
+
+    def _area_detection_finished(self) -> None:
+        worker = self.area_detection_worker
+        self.area_detection_worker = None
+        if worker is not None:
+            worker.deleteLater()
+        self._set_area_detection_busy(False)
+
+    def _set_area_detection_busy(self, busy: bool) -> None:
+        self.detect_areas_button.setText("Detecting..." if busy else "Detect areas")
+        self.detect_areas_button.setEnabled(not busy)
+        for control in (
+            self.select_button,
+            self.auto_game_button,
+            self.settings_button,
+            self.language_combo,
+            self.target_language_combo,
+            self.preset_combo,
+            self.new_preset_button,
+            self.rename_preset_button,
+            self.zone_table,
+            self.start_button,
+        ):
+            control.setEnabled(not busy)
+        self.delete_preset_button.setEnabled(
+            not busy and len(self.config.preset_names()) > 1
+        )
 
     def select_region(self) -> None:
         self.config.auto_game_enabled = False
@@ -2234,6 +2474,9 @@ class MainWindow(QMainWindow):
         self.target_language_combo.setEnabled(enabled)
         self.glossary_profile_combo.setEnabled(True)
         self.settings_button.setEnabled(enabled)
+        self.detect_areas_button.setEnabled(
+            enabled and self.area_detection_worker is None
+        )
         self.select_button.setEnabled(True)
         self.auto_game_button.setEnabled(enabled)
         self.preset_combo.setEnabled(True)
@@ -2462,6 +2705,9 @@ class MainWindow(QMainWindow):
         if self.worker is not None:
             self.worker.stop()
             self.worker.wait(3000)
+        if self.area_detection_worker is not None:
+            self.area_detection_worker.requestInterruption()
+            self.area_detection_worker.wait(3000)
         if self.obs_output is not None:
             output = self.obs_output
             self.obs_output = None

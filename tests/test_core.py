@@ -8,6 +8,11 @@ from pathlib import Path
 
 import numpy as np
 
+from onscreentl.area_detection import (
+    AreaSuggestion,
+    propose_translation_areas,
+    suggestions_to_zones,
+)
 from onscreentl.capture import frame_difference
 from onscreentl.config import AppConfig
 from onscreentl.game_detection import GameWindow, find_game_window, profile_for_window_identity
@@ -111,6 +116,71 @@ def test_roboflow_ui_predictions_are_normalized_and_clamped() -> None:
     assert detections[0].box == (0, 10, 100, 70)
     assert detections[0].label == "ui popup"
     assert detections[0].confidence == 0.91
+
+
+def test_local_area_detection_groups_complete_dialogue_lines() -> None:
+    lines = [
+        OcrLine((850, 700, 1070, 738), "戴莉", 0.99),
+        OcrLine(
+            (400, 760, 1520, 800),
+            "我不会粗暴地对待你，毕竟你不是敌人，那会让你不太舒服，",
+            0.99,
+        ),
+        OcrLine((600, 812, 1320, 852), "甚至留下后遗症。", 0.99),
+    ]
+
+    suggestions = propose_translation_areas(lines, 1920, 1080)
+
+    assert len(suggestions) == 1
+    suggestion = suggestions[0]
+    assert suggestion.mode == "dialogue"
+    assert suggestion.line_count == 3
+    left, top, right, bottom = suggestion.box
+    assert left < 400 and top < 700
+    assert right > 1520 and bottom > 852
+
+
+def test_local_area_detection_separates_regions_and_ignores_numeric_hud() -> None:
+    lines = [
+        OcrLine((50, 60, 300, 88), "时代的浪潮 主线", 0.99),
+        OcrLine((55, 100, 310, 128), "再和报童聊聊", 0.99),
+        OcrLine((1520, 80, 1610, 110), "商城", 0.99),
+        OcrLine((900, 500, 980, 530), "319米", 0.99),
+    ]
+
+    suggestions = propose_translation_areas(lines, 1920, 1080)
+
+    assert len(suggestions) == 2
+    assert {suggestion.mode for suggestion in suggestions} == {"auto", "ui"}
+    assert all("319米" not in suggestion.text for suggestion in suggestions)
+    first, second = suggestions
+    assert first.box[2] <= second.box[0] or second.box[2] <= first.box[0]
+
+
+def test_area_suggestions_map_back_to_monitor_and_display_coordinates() -> None:
+    source = CaptureRegion(100, 50, 960, 540, 0, 0, 1920, 1080, 1)
+    suggestion = AreaSuggestion(
+        (100, 200, 500, 400),
+        "dialogue",
+        2,
+        "完整句子。",
+        80.0,
+    )
+
+    zones = suggestions_to_zones([suggestion], source, 1920, 1080)
+
+    assert len(zones) == 1
+    zone = zones[0]
+    assert zone.mode == "dialogue"
+    assert zone.name == "Detected dialogue 1"
+    assert zone.region.monitor_index == 1
+    assert zone.region.capture_tuple == (100, 200, 500, 400)
+    assert (
+        zone.region.display_x,
+        zone.region.display_y,
+        zone.region.display_width,
+        zone.region.display_height,
+    ) == (150, 150, 200, 100)
 
 
 def test_multiple_translation_zones_round_trip(tmp_path: Path) -> None:

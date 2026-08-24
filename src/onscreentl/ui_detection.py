@@ -9,7 +9,7 @@ import urllib.request
 from dataclasses import dataclass
 from typing import Any
 
-DEFAULT_UI_MODEL = "game-ui-detection-cjldj/1"
+DEFAULT_UI_MODEL = "game-ui-detection-cjldj/8"
 _MODEL_ID = re.compile(r"^[a-zA-Z0-9_-]+/[1-9][0-9]*$")
 
 
