@@ -14,6 +14,7 @@ VK_F8 = 0x77
 VK_F9 = 0x78
 VK_F10 = 0x79
 VK_F11 = 0x7A
+VK_F12 = 0x7B
 VK_UP = 0x26
 VK_DOWN = 0x28
 
@@ -24,6 +25,7 @@ class _HotkeySignals(QObject):
     scan_requested = Signal()
     preset_requested = Signal()
     previous_preset_requested = Signal()
+    training_capture_requested = Signal()
 
 
 class GlobalHotkeys(QAbstractNativeEventFilter):
@@ -53,6 +55,10 @@ class GlobalHotkeys(QAbstractNativeEventFilter):
     def previous_preset_requested(self):
         return self._signals.previous_preset_requested
 
+    @property
+    def training_capture_requested(self):
+        return self._signals.training_capture_requested
+
     def register(self) -> bool:
         user32 = ctypes.windll.user32
         mappings = (
@@ -71,6 +77,12 @@ class GlobalHotkeys(QAbstractNativeEventFilter):
                 MOD_NOREPEAT | MOD_CONTROL | MOD_SHIFT,
                 VK_DOWN,
                 "Ctrl+Shift+Down",
+            ),
+            (
+                7,
+                MOD_NOREPEAT | MOD_CONTROL | MOD_SHIFT,
+                VK_F12,
+                "Ctrl+Shift+F12",
             ),
         )
         self.failed_shortcuts = []
@@ -106,4 +118,6 @@ class GlobalHotkeys(QAbstractNativeEventFilter):
             self._signals.previous_preset_requested.emit()
         elif msg.wParam == 6:
             self._signals.preset_requested.emit()
+        elif msg.wParam == 7:
+            self._signals.training_capture_requested.emit()
         return True, 0

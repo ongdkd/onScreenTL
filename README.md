@@ -29,6 +29,8 @@ Click **Latest** while translation is running to edit the complete translated se
 
 Click **Copy screen** to copy the selected game monitor with the current translations composited into the image. Paste it directly into chat or an image editor. By default, the live overlay is excluded from normal Windows capture so OCR receives the original game text instead of repeatedly reading its own translation.
 
+Click **Training shot** or press `Ctrl+Shift+F12` while playing to save one clean, lossless gameplay screenshot for detector training. Turn on **Auto shots** to capture immediately and then every 5 seconds until you turn it off. OnScreenTL briefly hides its overlays before each capture and saves the PNG files directly in the project `image` folder (for this checkout, `G:\Download\OnScreenTL\image`). Auto shots starts off whenever the app is opened, and screenshots are never uploaded automatically.
+
 To show the same live in-game translation in OBS **Display Capture**, open **Settings** and enable **Visible in OBS Display Capture / screen sharing**. OBS, screenshots, and screen-sharing apps can then see the translation overlay directly. Because OnScreenTL screen capture may also see the translation, this mode can slightly reduce OCR stability when translated text covers the original text.
 
 Alternatively, click **OBS output** and add **Window Capture → OnScreenTL OBS Output** above the game source. Add a **Chroma Key** filter using green. This separate output stays captureable without exposing the in-game overlay to OnScreenTL OCR.
@@ -38,6 +40,7 @@ Shortcuts:
 - `F8`: start or stop translation
 - `F9`: add a new area
 - `F10`: force an immediate scan
+- `Ctrl+Shift+F12`: save one clean local training screenshot
 - `F11`: switch to the next area preset
 - `Ctrl+Shift+Up`: switch to the previous area preset
 - `Ctrl+Shift+Down`: switch to the next area preset

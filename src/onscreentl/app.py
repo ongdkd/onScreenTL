@@ -152,6 +152,7 @@ def main() -> int:
     hotkeys.scan_requested.connect(window.scan_now)
     hotkeys.preset_requested.connect(window.cycle_preset)
     hotkeys.previous_preset_requested.connect(window.previous_preset)
+    hotkeys.training_capture_requested.connect(window.capture_training_screenshot)
     registered = hotkeys.register()
     if not registered:
         failed = ", ".join(hotkeys.failed_shortcuts)

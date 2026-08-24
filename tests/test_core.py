@@ -22,6 +22,11 @@ from onscreentl.ocr import contains_cjk, parse_paddle_v2, parse_paddle_v3
 from onscreentl.translation import TranslationCache
 from onscreentl.translation import Translator
 from onscreentl.ui_detection import parse_roboflow_detections
+from onscreentl.training_capture import (
+    project_training_screenshot_directory,
+    save_training_screenshot,
+    training_screenshot_directory,
+)
 import onscreentl.translation as translation_module
 from onscreentl.worker import (
     without_blue_name_lines,
@@ -45,6 +50,36 @@ def test_capture_region_round_trip() -> None:
     region = CaptureRegion(10, 20, 300, 100, 20, 40, 620, 240, 0)
     assert CaptureRegion.from_dict(region.to_dict()) == region
     assert region.capture_tuple == (20, 40, 620, 240)
+
+
+def test_training_screenshot_uses_safe_profile_folder_and_lossless_png(
+    tmp_path: Path,
+) -> None:
+    frame = np.zeros((8, 12, 3), dtype=np.uint8)
+    frame[:, :, 1] = 180
+    output = save_training_screenshot(frame, "LOTM: Main / Game", root=tmp_path)
+
+    assert output.parent == training_screenshot_directory(
+        "LOTM: Main / Game", tmp_path
+    )
+    assert output.parent.name == "lotm-main-game"
+    assert output.suffix == ".png"
+    assert output.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+
+
+def test_training_screenshot_can_save_directly_in_project_image_folder(
+    tmp_path: Path,
+) -> None:
+    frame = np.zeros((8, 12, 3), dtype=np.uint8)
+    output = save_training_screenshot(
+        frame,
+        "LOTM",
+        output_directory=tmp_path,
+    )
+
+    assert output.parent == tmp_path
+    assert output.name.startswith("lotm_")
+    assert project_training_screenshot_directory().name == "image"
 
 
 def test_config_round_trip(tmp_path: Path) -> None:

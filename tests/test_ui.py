@@ -28,6 +28,70 @@ def _window(monkeypatch) -> MainWindow:
     )
 
 
+def test_training_capture_worker_saves_the_clean_captured_frame(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    captured: dict[str, object] = {}
+
+    class FakeCapture:
+        def __init__(self, monitor_index: int) -> None:
+            captured["monitor"] = monitor_index
+
+        def grab(self, region):
+            captured["region"] = region
+            return __import__("numpy").zeros((20, 30, 3), dtype="uint8")
+
+        def close(self) -> None:
+            captured["closed"] = True
+
+    def save(frame, dataset_name, *, output_directory=None):
+        captured["frame_shape"] = frame.shape
+        captured["dataset"] = dataset_name
+        captured["output_directory"] = output_directory
+        return tmp_path / "shot.png"
+
+    monkeypatch.setattr(ui_module, "ScreenCapture", FakeCapture)
+    monkeypatch.setattr(ui_module, "save_training_screenshot", save)
+    region = CaptureRegion(10, 20, 360, 120, 10, 20, 370, 140, 0)
+    worker = ui_module.TrainingCaptureWorker(region, "lotm", tmp_path)
+    saved: list[str] = []
+    worker.saved.connect(saved.append)
+
+    worker.run()
+
+    assert captured["monitor"] == 0
+    assert captured["region"] == region.capture_tuple
+    assert captured["frame_shape"] == (20, 30, 3)
+    assert captured["dataset"] == "lotm"
+    assert captured["output_directory"] == tmp_path
+    assert captured["closed"] is True
+    assert saved == [str(tmp_path / "shot.png")]
+
+
+def test_auto_training_capture_starts_immediately_and_can_be_stopped(
+    monkeypatch,
+) -> None:
+    window = _window(monkeypatch)
+    requested: list[bool] = []
+    monkeypatch.setattr(
+        window,
+        "capture_training_screenshot",
+        lambda automatic=False: requested.append(automatic),
+    )
+
+    window.auto_training_capture_button.setChecked(True)
+
+    assert window.auto_training_capture_button.text() == "Auto shots: On"
+    assert requested == [True]
+
+    window.auto_training_capture_button.setChecked(False)
+
+    assert window.auto_training_capture_button.text() == "Auto shots: Off"
+    assert not window._auto_training_capture_timer.isActive()
+    window.close()
+
+
 def test_settings_keep_scan_intervals_and_grouping_distance() -> None:
     _app()
     config = AppConfig(

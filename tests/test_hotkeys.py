@@ -45,7 +45,7 @@ def test_registration_reports_exact_shortcut_failures(monkeypatch) -> None:
     assert not hotkeys.register()
     assert hotkeys.failed_shortcuts == ["F9", "Ctrl+Shift+Up"]
     hotkeys.unregister()
-    assert user32.unregistered == [1, 3, 4, 6]
+    assert user32.unregistered == [1, 3, 4, 6, 7]
 
 
 def test_native_hotkey_messages_emit_the_expected_actions() -> None:
@@ -56,8 +56,9 @@ def test_native_hotkey_messages_emit_the_expected_actions() -> None:
     hotkeys.scan_requested.connect(lambda: actions.append("scan"))
     hotkeys.preset_requested.connect(lambda: actions.append("next"))
     hotkeys.previous_preset_requested.connect(lambda: actions.append("previous"))
+    hotkeys.training_capture_requested.connect(lambda: actions.append("capture"))
 
-    for hotkey_id in (1, 2, 3, 4, 5, 6):
+    for hotkey_id in (1, 2, 3, 4, 5, 6, 7):
         message = wintypes.MSG()
         message.message = WM_HOTKEY
         message.wParam = hotkey_id
@@ -67,7 +68,15 @@ def test_native_hotkey_messages_emit_the_expected_actions() -> None:
         )
         assert handled
 
-    assert actions == ["toggle", "select", "scan", "next", "previous", "next"]
+    assert actions == [
+        "toggle",
+        "select",
+        "scan",
+        "next",
+        "previous",
+        "next",
+        "capture",
+    ]
 
 
 def test_qt_native_event_filter_receives_windows_hotkey_message() -> None:

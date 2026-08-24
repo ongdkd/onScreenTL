@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ctypes
 from dataclasses import dataclass, replace
+from pathlib import Path
 
 from PySide6.QtCore import QPoint, QRect, QThread, QTimer, Qt, Signal
 from PySide6.QtGui import QBrush, QColor, QFont, QGuiApplication, QPainter, QPen, QScreen
@@ -38,6 +39,10 @@ from .glossaries import GLOSSARY_PROFILE_CHOICES
 from .models import CaptureRegion, OverlayLine, TranslationZone
 from .ocr import PaddleOcrEngine
 from .translation import TranslationCache
+from .training_capture import (
+    project_training_screenshot_directory,
+    save_training_screenshot,
+)
 from .worker import TranslationWorker
 
 
@@ -115,6 +120,51 @@ class AreaDetectionWorker(QThread):
                 frame.shape[0],
             )
             self.detected.emit(zones)
+        except Exception as error:
+            self.failed.emit(str(error))
+        finally:
+            if capture is not None:
+                capture.close()
+
+
+class TrainingCaptureWorker(QThread):
+    """Capture a clean frame and encode it without blocking the UI thread."""
+
+    captured = Signal()
+    saved = Signal(str)
+    failed = Signal(str)
+
+    def __init__(
+        self,
+        region: CaptureRegion,
+        dataset_name: str,
+        output_directory: Path | None = None,
+    ) -> None:
+        super().__init__()
+        self.region = region
+        self.dataset_name = dataset_name
+        self.output_directory = output_directory
+
+    def run(self) -> None:
+        capture: ScreenCapture | None = None
+        try:
+            capture = ScreenCapture(self.region.monitor_index)
+            frame = capture.grab(self.region.capture_tuple)
+            if frame is None or frame.size == 0:
+                raise RuntimeError(
+                    "Windows could not capture the selected game display."
+                )
+            capture.close()
+            capture = None
+            self.captured.emit()
+            if self.isInterruptionRequested():
+                return
+            path = save_training_screenshot(
+                frame,
+                self.dataset_name,
+                output_directory=self.output_directory,
+            )
+            self.saved.emit(str(path))
         except Exception as error:
             self.failed.emit(str(error))
         finally:
@@ -1313,7 +1363,16 @@ class MainWindow(QMainWindow):
         self.config = config
         self.worker: TranslationWorker | None = None
         self.area_detection_worker: AreaDetectionWorker | None = None
+        self.training_capture_worker: TrainingCaptureWorker | None = None
+        self._training_capture_is_automatic = False
         self._area_detection_was_visible = False
+        self._training_capture_main_was_active = False
+        self._training_capture_overlay_states: list[
+            tuple[TranslationOverlay, bool]
+        ] = []
+        self._training_capture_visible_indicators: list[PresetIndicator] = []
+        self._training_capture_visible_editors: list[AreaEditor] = []
+        self._training_capture_obs_was_visible = False
         self._stopping = False
         self._selection_after_stop_requested = False
         self._selection_after_stop_index: int | None = None
@@ -1329,6 +1388,12 @@ class MainWindow(QMainWindow):
         self._opacity_save_timer.setSingleShot(True)
         self._opacity_save_timer.setInterval(250)
         self._opacity_save_timer.timeout.connect(self.config.save)
+        self._auto_training_capture_timer = QTimer(self)
+        self._auto_training_capture_timer.setSingleShot(True)
+        self._auto_training_capture_timer.setInterval(5000)
+        self._auto_training_capture_timer.timeout.connect(
+            self._capture_automatic_training_screenshot
+        )
         self.latest_translation = ""
         self._latest_zone_index = -1
         self._latest_source = ""
@@ -1375,7 +1440,12 @@ class MainWindow(QMainWindow):
             "Open a chroma-key translation window for OBS Window Capture"
         )
         self.settings_button = QPushButton("Settings")
+        self.training_capture_button = QPushButton("Training shot")
+        self.training_capture_button.setToolTip(
+            "Save one clean game screenshot locally (Ctrl+Shift+F12)"
+        )
         header.addWidget(self.copy_screen_button)
+        header.addWidget(self.training_capture_button)
         header.addWidget(self.obs_output_button)
         header.addWidget(self.latest_button)
         header.addWidget(self.settings_button)
@@ -1524,7 +1594,14 @@ class MainWindow(QMainWindow):
         self.stop_button = QPushButton("Stop")
         self.stop_button.setEnabled(False)
         run_buttons.addWidget(self.start_button, 3)
+        self.auto_training_capture_button = QPushButton("Auto shots: Off")
+        self.auto_training_capture_button.setCheckable(True)
+        self.auto_training_capture_button.setToolTip(
+            "Save a clean detector-training screenshot every 5 seconds in the "
+            "project image folder"
+        )
         run_buttons.addWidget(self.stop_button, 1)
+        run_buttons.addWidget(self.auto_training_capture_button, 1)
         layout.addLayout(run_buttons)
 
         # Keep a status sink for worker and hotkey messages without occupying
@@ -1533,6 +1610,7 @@ class MainWindow(QMainWindow):
         self.status_label.hide()
         help_label = QLabel(
             "F8 start/stop  •  F9 add area  •  F10 scan  •  "
+            "Ctrl+Shift+F12 training shot  •  "
             "Ctrl+Shift+↑/↓ presets  •  "
             "Use borderless-windowed mode"
         )
@@ -1548,6 +1626,12 @@ class MainWindow(QMainWindow):
         self.stop_button.clicked.connect(self.stop_translation)
         self.settings_button.clicked.connect(self.open_settings)
         self.copy_screen_button.clicked.connect(self.copy_screen_with_translations)
+        self.training_capture_button.clicked.connect(
+            lambda: self.capture_training_screenshot(automatic=False)
+        )
+        self.auto_training_capture_button.toggled.connect(
+            self.toggle_automatic_training_capture
+        )
         self.obs_output_button.toggled.connect(self.toggle_obs_output)
         self.latest_button.clicked.connect(self.show_latest_translation)
         self.zone_table.currentCellChanged.connect(
@@ -1752,6 +1836,188 @@ class MainWindow(QMainWindow):
         self.status_label.setText(
             "Screen copied with translations — paste it into chat or an image editor."
         )
+
+    def capture_training_screenshot(self, automatic: bool = False) -> None:
+        """Save a clean game-window/display frame for later model training."""
+
+        if self.area_detection_worker is not None or self.selectors:
+            self.status_label.setText(
+                "Finish area detection or selection before taking a training shot."
+            )
+            return
+        if self.training_capture_worker is not None:
+            self.status_label.setText("A training screenshot is already being saved.")
+            return
+        region = self._training_capture_region()
+        if region is None:
+            self.status_label.setText(
+                "Choose a game window or add an area before taking a training shot."
+            )
+            return
+
+        self._training_capture_overlay_states = [
+            (overlay, overlay._display_enabled)
+            for overlay in self.overlays
+        ]
+        self._training_capture_visible_indicators = [
+            indicator for indicator in self.preset_indicators if indicator.isVisible()
+        ]
+        self._training_capture_visible_editors = [
+            editor for editor in self.area_editors if editor.isVisible()
+        ]
+        for overlay, _enabled in self._training_capture_overlay_states:
+            overlay.set_display_enabled(False)
+        for widget in (
+            *self._training_capture_visible_indicators,
+            *self._training_capture_visible_editors,
+        ):
+            widget.hide()
+        self._training_capture_obs_was_visible = bool(
+            self.obs_output is not None and self.obs_output.isVisible()
+        )
+        if self._training_capture_obs_was_visible and self.obs_output is not None:
+            self.obs_output.hide()
+
+        self._training_capture_main_was_active = self.isActiveWindow()
+        if self._training_capture_main_was_active:
+            self.hide()
+        worker = TrainingCaptureWorker(
+            region,
+            self._training_capture_dataset_name(),
+            project_training_screenshot_directory(),
+        )
+        self.training_capture_worker = worker
+        self._training_capture_is_automatic = automatic
+        worker.captured.connect(self._training_capture_captured)
+        worker.saved.connect(self._training_capture_saved)
+        worker.failed.connect(self._training_capture_failed)
+        worker.finished.connect(self._training_capture_finished)
+        self.training_capture_button.setEnabled(False)
+        if not automatic:
+            self.training_capture_button.setText("Capturing...")
+            self.status_label.setText("Capturing one clean training screenshot...")
+        QTimer.singleShot(160, worker.start)
+
+    def toggle_automatic_training_capture(self, enabled: bool) -> None:
+        """Start or stop periodic clean screenshots for detector training."""
+
+        self._auto_training_capture_timer.stop()
+        if not enabled:
+            self.auto_training_capture_button.setText("Auto shots: Off")
+            self.status_label.setText("Automatic training screenshots stopped.")
+            return
+        if self._training_capture_region() is None:
+            self.auto_training_capture_button.blockSignals(True)
+            self.auto_training_capture_button.setChecked(False)
+            self.auto_training_capture_button.blockSignals(False)
+            self.auto_training_capture_button.setText("Auto shots: Off")
+            self.status_label.setText(
+                "Choose a game window or add an area before enabling automatic shots."
+            )
+            return
+        self.auto_training_capture_button.setText("Auto shots: On")
+        self.status_label.setText(
+            f"Automatic training screenshots enabled: "
+            f"{project_training_screenshot_directory()}"
+        )
+        self._capture_automatic_training_screenshot()
+
+    def _capture_automatic_training_screenshot(self) -> None:
+        if not self.auto_training_capture_button.isChecked():
+            return
+        if self.training_capture_worker is not None:
+            self._auto_training_capture_timer.start()
+            return
+        self.capture_training_screenshot(automatic=True)
+        if self.training_capture_worker is None:
+            self._auto_training_capture_timer.start()
+
+    def _training_capture_region(self) -> CaptureRegion | None:
+        if self.config.auto_game_enabled:
+            target = find_game_window(
+                list_game_windows(),
+                self.config.auto_game_executable,
+                self.config.auto_game_title,
+            )
+            if target is not None:
+                left, top, right, bottom = target.client_rect
+                return capture_region_from_display_rect(
+                    QRect(left, top, right - left, bottom - top)
+                )
+
+        screens = list(QGuiApplication.screens())
+        if not screens:
+            return None
+        selected = self.zone_table.currentRow()
+        candidates = (
+            [self.config.zones[selected]]
+            if 0 <= selected < len(self.config.zones)
+            else list(self.config.zones)
+        )
+        monitor_index = next(
+            (
+                zone.region.monitor_index
+                for zone in candidates
+                if 0 <= zone.region.monitor_index < len(screens)
+            ),
+            None,
+        )
+        if monitor_index is None:
+            return None
+        return capture_region_from_display_rect(QRect(screens[monitor_index].geometry()))
+
+    def _training_capture_dataset_name(self) -> str:
+        profile = self._active_glossary_profile.strip()
+        if profile and profile not in {"auto", "general"}:
+            return profile
+        return self.config.active_preset.strip() or "general"
+
+    def _training_capture_captured(self) -> None:
+        for overlay, enabled in self._training_capture_overlay_states:
+            overlay.set_display_enabled(enabled)
+        for indicator in self._training_capture_visible_indicators:
+            indicator.show_indicator()
+        for editor in self._training_capture_visible_editors:
+            editor.show()
+            editor.raise_()
+        self._training_capture_overlay_states = []
+        self._training_capture_visible_indicators = []
+        self._training_capture_visible_editors = []
+        if self._training_capture_obs_was_visible and self.obs_output is not None:
+            self.obs_output.show()
+            self.obs_output.raise_()
+        self._training_capture_obs_was_visible = False
+        if self._training_capture_main_was_active:
+            self.show()
+            self.raise_()
+            self.activateWindow()
+        self._training_capture_main_was_active = False
+
+    def _training_capture_saved(self, path: str) -> None:
+        self.status_label.setText(f"Training screenshot saved: {path}")
+        if not self._training_capture_is_automatic:
+            self.training_capture_button.setText("Saved ✓")
+            QTimer.singleShot(1400, self._reset_training_capture_button)
+
+    def _training_capture_failed(self, message: str) -> None:
+        self._training_capture_captured()
+        self.status_label.setText(f"Training screenshot failed: {message}")
+
+    def _training_capture_finished(self) -> None:
+        worker = self.training_capture_worker
+        self.training_capture_worker = None
+        if worker is not None:
+            worker.deleteLater()
+        self.training_capture_button.setEnabled(True)
+        if self.training_capture_button.text() == "Capturing...":
+            self._reset_training_capture_button()
+        self._training_capture_is_automatic = False
+        if self.auto_training_capture_button.isChecked():
+            self._auto_training_capture_timer.start()
+
+    def _reset_training_capture_button(self) -> None:
+        if self.training_capture_worker is None:
+            self.training_capture_button.setText("Training shot")
 
     def show_latest_translation(self) -> None:
         if not self.latest_translation:
@@ -2698,6 +2964,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event: object) -> None:
         self._save_all_area_editor_changes()
+        self._auto_training_capture_timer.stop()
         self._save_ui_config()
         self._close_selectors()
         self._close_area_editors()
@@ -2708,6 +2975,9 @@ class MainWindow(QMainWindow):
         if self.area_detection_worker is not None:
             self.area_detection_worker.requestInterruption()
             self.area_detection_worker.wait(3000)
+        if self.training_capture_worker is not None:
+            self.training_capture_worker.requestInterruption()
+            self.training_capture_worker.wait(3000)
         if self.obs_output is not None:
             output = self.obs_output
             self.obs_output = None
