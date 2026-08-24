@@ -3,12 +3,36 @@ Set-Location -LiteralPath $PSScriptRoot
 
 function Test-Python312([string]$Command, [string[]]$Arguments) {
     try {
-        & $Command @Arguments -c "import sys; raise SystemExit(0 if sys.version_info[:2] == (3, 12) else 1)" 2>$null
+        & $Command @Arguments -c "import sys; raise SystemExit(0 if sys.version_info[:2] == (3, 12) and sys.maxsize > 2**32 else 1)" 2>$null
         return $LASTEXITCODE -eq 0
     }
     catch {
         return $false
     }
+}
+
+function Find-Python312 {
+    $Launcher = Get-Command py -ErrorAction SilentlyContinue
+    if ($null -ne $Launcher -and (Test-Python312 $Launcher.Source @("-3.12"))) {
+        return @($Launcher.Source, "-3.12")
+    }
+
+    $Python = Get-Command python -ErrorAction SilentlyContinue
+    if ($null -ne $Python -and (Test-Python312 $Python.Source @())) {
+        return @($Python.Source)
+    }
+
+    $KnownLocations = @(
+        (Join-Path $env:LOCALAPPDATA "Programs\Python\Python312\python.exe"),
+        (Join-Path $env:ProgramFiles "Python312\python.exe")
+    )
+    foreach ($Location in $KnownLocations) {
+        if ((Test-Path -LiteralPath $Location) -and (Test-Python312 $Location @())) {
+            return @($Location)
+        }
+    }
+
+    return @()
 }
 
 $PortablePython = Join-Path $PSScriptRoot ".runtime\python312\python.exe"
@@ -20,25 +44,27 @@ if ((Test-Path -LiteralPath $PortablePython) -and (Test-Python312 $PortablePytho
 }
 
 if ($null -eq $OnScreenPython) {
-    $PythonCommand = $null
-    $PythonArguments = @()
+    $PythonInvocation = @(Find-Python312)
+    if ($PythonInvocation.Count -eq 0) {
+        $Winget = Get-Command winget -ErrorAction SilentlyContinue
+        if ($null -eq $Winget) {
+            throw "Python 3.12 is required, and Windows Package Manager (winget) was not found. Install Python 3.12 (64-bit) from python.org, then run Install.bat again."
+        }
 
-    $Launcher = Get-Command py -ErrorAction SilentlyContinue
-    if ($null -ne $Launcher -and (Test-Python312 $Launcher.Source @("-3.12"))) {
-        $PythonCommand = $Launcher.Source
-        $PythonArguments = @("-3.12")
-    }
+        Write-Host "Python 3.12 was not found. Installing it now..." -ForegroundColor Cyan
+        & $Winget.Source install --id Python.Python.3.12 --exact --scope user --accept-package-agreements --accept-source-agreements
+        if ($LASTEXITCODE -ne 0) {
+            throw "Windows Package Manager could not install Python 3.12."
+        }
 
-    if ($null -eq $PythonCommand) {
-        $Python = Get-Command python -ErrorAction SilentlyContinue
-        if ($null -ne $Python -and (Test-Python312 $Python.Source @())) {
-            $PythonCommand = $Python.Source
+        $PythonInvocation = @(Find-Python312)
+        if ($PythonInvocation.Count -eq 0) {
+            throw "Python 3.12 was installed but could not be located. Close this window and run Install.bat again."
         }
     }
 
-    if ($null -eq $PythonCommand) {
-        throw "Python 3.12 (64-bit) was not found. Install it from python.org, then run Install.bat again."
-    }
+    $PythonCommand = $PythonInvocation[0]
+    $PythonArguments = @($PythonInvocation | Select-Object -Skip 1)
 
     $OnScreenPython = Join-Path $PSScriptRoot ".venv\Scripts\python.exe"
     $VenvIsHealthy = (Test-Path -LiteralPath $OnScreenPython) -and (Test-Python312 $OnScreenPython @())

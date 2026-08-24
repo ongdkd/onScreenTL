@@ -4,7 +4,7 @@ OnScreenTL is a Windows desktop prototype for translating Japanese or Chinese ga
 
 ## Install
 
-Requirements: Windows 10/11, 64-bit Python 3.12, and an internet connection for installation and translation.
+Requirements: Windows 10/11 and an internet connection for installation and translation. If 64-bit Python 3.12 is not installed, `Install.bat` installs it automatically through Windows Package Manager.
 
 1. Double-click `Install.bat`.
 2. Wait for the OCR packages to install. They are large, so the first installation takes several minutes.
