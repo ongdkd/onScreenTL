@@ -16,6 +16,7 @@ from onscreentl.models import CaptureRegion, OcrLine, TranslationZone
 from onscreentl.ocr import contains_cjk, parse_paddle_v2, parse_paddle_v3
 from onscreentl.translation import TranslationCache
 from onscreentl.translation import Translator
+from onscreentl.ui_detection import parse_roboflow_detections
 import onscreentl.translation as translation_module
 from onscreentl.worker import (
     without_blue_name_lines,
@@ -87,6 +88,29 @@ def test_saved_game_window_prefers_executable_then_title() -> None:
     assert find_game_window(windows, r"C:\Games\game.exe", "Old title") == first
     assert find_game_window(windows, "", "Launcher") == second
     assert find_game_window(windows, r"D:\Moved\game.exe") == first
+
+
+def test_roboflow_ui_predictions_are_normalized_and_clamped() -> None:
+    response = {
+        "predictions": [
+            {
+                "x": 50,
+                "y": 40,
+                "width": 120,
+                "height": 60,
+                "confidence": 0.91,
+                "class": "ui popup",
+            },
+            {"class": "invalid"},
+        ]
+    }
+
+    detections = parse_roboflow_detections(response, 100, 80)
+
+    assert len(detections) == 1
+    assert detections[0].box == (0, 10, 100, 70)
+    assert detections[0].label == "ui popup"
+    assert detections[0].confidence == 0.91
 
 
 def test_multiple_translation_zones_round_trip(tmp_path: Path) -> None:

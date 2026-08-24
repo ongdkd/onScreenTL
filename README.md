@@ -63,4 +63,16 @@ py -3.12 -m venv .venv
 .venv\Scripts\python.exe -m onscreentl
 ```
 
+### Experimental game UI detection
+
+The optional evaluation tool sends one supplied screenshot to a Roboflow-hosted object-detection model and saves an annotated image plus a JSON timing report. It is not part of live translation and never uploads screenshots unless you run the command explicitly.
+
+```powershell
+$env:ROBOFLOW_API_KEY = "your-key"
+$env:PYTHONPATH = "src"
+.venv\Scripts\python.exe tools\evaluate_ui_detector.py game-screenshot.png
+```
+
+The default model is `game-ui-detection-cjldj/1`; pass `--model project-slug/version` if Roboflow exposes a different trained version. The source dataset is **Game-UI-Detection** by TPs Workspace, licensed under CC BY 4.0: <https://universe.roboflow.com/tps-workspace-ecdmm/game-ui-detection-cjldj>.
+
 Runtime settings, logs, and the translation cache are stored under `%LOCALAPPDATA%\OnScreenTL`.
