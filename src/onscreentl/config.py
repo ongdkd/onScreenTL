@@ -40,6 +40,9 @@ class AppConfig:
     active_preset: str = "Default"
     area_presets: dict[str, list[TranslationZone]] = field(default_factory=dict)
     preset_ocr_profiles: dict[str, str] = field(default_factory=dict)
+    auto_game_enabled: bool = False
+    auto_game_executable: str = ""
+    auto_game_title: str = ""
 
     @classmethod
     def load(cls, path: Path | None = None) -> AppConfig:
@@ -93,6 +96,9 @@ class AppConfig:
         )
         config.change_threshold = _bounded_float(data.get("change_threshold"), 0.1, 50.0, 3.5)
         config.min_confidence = _bounded_float(data.get("min_confidence"), 0.0, 1.0, 0.55)
+        config.auto_game_enabled = _bounded_bool(data.get("auto_game_enabled"), False)
+        config.auto_game_executable = str(data.get("auto_game_executable", ""))
+        config.auto_game_title = str(data.get("auto_game_title", ""))
         zones = [TranslationZone.from_dict(item) for item in data.get("zones", [])]
         config.zones = [zone for zone in zones if zone is not None]
         if not config.zones:

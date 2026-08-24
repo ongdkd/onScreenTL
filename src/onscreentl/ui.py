@@ -31,6 +31,7 @@ from PySide6.QtWidgets import (
 )
 
 from .config import AppConfig
+from .game_detection import GameWindow, find_game_window, list_game_windows
 from .glossaries import GLOSSARY_PROFILE_CHOICES
 from .models import CaptureRegion, OverlayLine, TranslationZone
 from .translation import TranslationCache
@@ -1326,6 +1327,11 @@ class MainWindow(QMainWindow):
         zone_header.addWidget(zone_hint)
         self.select_button = QPushButton("+ Add area")
         self.select_button.setToolTip("Draw a new translation area on any display")
+        self.auto_game_button = QPushButton("Use game window")
+        self.auto_game_button.setToolTip(
+            "Choose a running game and automatically translate its whole window"
+        )
+        zone_header.addWidget(self.auto_game_button)
         zone_header.addWidget(self.select_button)
         zone_layout.addLayout(zone_header)
 
@@ -1464,6 +1470,7 @@ class MainWindow(QMainWindow):
 
         self.setCentralWidget(root)
         self.select_button.clicked.connect(self.select_region)
+        self.auto_game_button.clicked.connect(self.select_game_window)
         self.start_button.clicked.connect(self.start_translation)
         self.stop_button.clicked.connect(self.stop_translation)
         self.settings_button.clicked.connect(self.open_settings)
@@ -1803,7 +1810,73 @@ class MainWindow(QMainWindow):
         self._update_glossary_status()
 
     def select_region(self) -> None:
+        self.config.auto_game_enabled = False
         self._begin_selection(None)
+
+    def select_game_window(self) -> None:
+        if self.worker is not None:
+            QMessageBox.information(
+                self, "Translation is running", "Stop translation before changing the game window."
+            )
+            return
+        windows = list_game_windows()
+        if not windows:
+            QMessageBox.information(
+                self,
+                "No game windows found",
+                "Open the game in windowed or borderless-windowed mode, then try again.",
+            )
+            return
+        labels = [window.label for window in windows]
+        selected_label, accepted = QInputDialog.getItem(
+            self,
+            "Choose game window",
+            "Running window",
+            labels,
+            0,
+            False,
+        )
+        if not accepted:
+            return
+        try:
+            selected = windows[labels.index(selected_label)]
+        except ValueError:
+            return
+        self._apply_game_window(selected)
+
+    def _apply_game_window(self, window: GameWindow, save: bool = True) -> bool:
+        left, top, right, bottom = window.client_rect
+        region = capture_region_from_display_rect(
+            QRect(left, top, right - left, bottom - top)
+        )
+        if region is None:
+            if save:
+                QMessageBox.warning(
+                    self, "Game window unavailable", "The selected game window is outside available displays."
+                )
+            return False
+        self.config.auto_game_enabled = True
+        self.config.auto_game_executable = window.executable
+        self.config.auto_game_title = window.title
+        self.config.zones = [TranslationZone(region, "auto", window.title or "Game window")]
+        if save:
+            self._save_ui_config()
+            self._refresh_zone_list(0)
+            self._rebuild_overlays()
+            self.status_label.setText(f"Auto Game Mode: {window.title}")
+        return True
+
+    def _refresh_auto_game_window(self) -> bool:
+        if not self.config.auto_game_enabled:
+            return True
+        target = find_game_window(
+            list_game_windows(),
+            self.config.auto_game_executable,
+            self.config.auto_game_title,
+        )
+        if target is None:
+            return False
+        return self._apply_game_window(target, save=False)
 
     def _begin_selection(self, replace_index: int | None) -> None:
         if self.worker is not None and self.worker.isRunning():
@@ -1994,6 +2067,17 @@ class MainWindow(QMainWindow):
     def start_translation(self) -> None:
         if self.worker is not None:
             return
+        if self.config.auto_game_enabled:
+            if not self._refresh_auto_game_window():
+                QMessageBox.information(
+                    self,
+                    "Game is not running",
+                    f'Open "{self.config.auto_game_title or "the selected game"}" in '
+                    "windowed or borderless-windowed mode, then press Start again.",
+                )
+                return
+            self._refresh_zone_list(0)
+            self._rebuild_overlays()
         if not self.config.zones:
             QMessageBox.information(self, "No translation areas", "Add at least one screen area first.")
             return
@@ -2151,6 +2235,7 @@ class MainWindow(QMainWindow):
         self.glossary_profile_combo.setEnabled(True)
         self.settings_button.setEnabled(enabled)
         self.select_button.setEnabled(True)
+        self.auto_game_button.setEnabled(enabled)
         self.preset_combo.setEnabled(True)
         self.new_preset_button.setEnabled(enabled)
         self.rename_preset_button.setEnabled(enabled)

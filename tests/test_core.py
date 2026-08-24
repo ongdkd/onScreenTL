@@ -10,7 +10,7 @@ import numpy as np
 
 from onscreentl.capture import frame_difference
 from onscreentl.config import AppConfig
-from onscreentl.game_detection import profile_for_window_identity
+from onscreentl.game_detection import GameWindow, find_game_window, profile_for_window_identity
 from onscreentl.glossaries import builtin_glossary
 from onscreentl.models import CaptureRegion, OcrLine, TranslationZone
 from onscreentl.ocr import contains_cjk, parse_paddle_v2, parse_paddle_v3
@@ -55,6 +55,9 @@ def test_config_round_trip(tmp_path: Path) -> None:
         overlay_background_opacity=42,
         overlay_capture_visible=True,
         ignore_blue_names=True,
+        auto_game_enabled=True,
+        auto_game_executable=r"C:\Games\Example\game.exe",
+        auto_game_title="Example Game",
         zones=[TranslationZone(region, "dialogue", "Dialogue", False)],
     )
     config.save(path)
@@ -69,8 +72,21 @@ def test_config_round_trip(tmp_path: Path) -> None:
     assert loaded.overlay_background_opacity == 42
     assert loaded.overlay_capture_visible is True
     assert loaded.ignore_blue_names is True
+    assert loaded.auto_game_enabled is True
+    assert loaded.auto_game_executable == r"C:\Games\Example\game.exe"
+    assert loaded.auto_game_title == "Example Game"
     assert loaded.zones == config.zones
     assert loaded.zones[0].enabled is False
+
+
+def test_saved_game_window_prefers_executable_then_title() -> None:
+    first = GameWindow(1, "Game", "game.exe", r"C:\Games\game.exe", (0, 0, 800, 600))
+    second = GameWindow(2, "Launcher", "launcher.exe", r"C:\Games\launcher.exe", (0, 0, 500, 400))
+    windows = [second, first]
+
+    assert find_game_window(windows, r"C:\Games\game.exe", "Old title") == first
+    assert find_game_window(windows, "", "Launcher") == second
+    assert find_game_window(windows, r"D:\Moved\game.exe") == first
 
 
 def test_multiple_translation_zones_round_trip(tmp_path: Path) -> None:

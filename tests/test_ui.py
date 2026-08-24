@@ -9,6 +9,7 @@ from PySide6.QtCore import QObject, QRect, Qt, Signal
 from PySide6.QtGui import QColor
 
 from onscreentl.config import AppConfig
+from onscreentl.game_detection import GameWindow
 from onscreentl.models import CaptureRegion, OverlayLine, TranslationZone
 from onscreentl.ui import MainWindow, SettingsDialog
 import onscreentl.ui as ui_module
@@ -626,4 +627,30 @@ def test_game_glossary_can_switch_live_and_show_auto_detection(monkeypatch) -> N
     assert worker.profiles == ["lotm", "auto"]
 
     window.worker = None
+    window.close()
+
+
+def test_auto_game_button_uses_selected_window(monkeypatch) -> None:
+    window = _window(monkeypatch)
+    game = GameWindow(
+        42,
+        "Example Game",
+        "game.exe",
+        r"C:\Games\Example\game.exe",
+        (20, 30, 660, 510),
+    )
+    monkeypatch.setattr(ui_module, "list_game_windows", lambda: [game])
+    monkeypatch.setattr(
+        ui_module.QInputDialog,
+        "getItem",
+        lambda *args, **kwargs: (game.label, True),
+    )
+
+    window.auto_game_button.click()
+
+    assert window.config.auto_game_enabled is True
+    assert window.config.auto_game_executable == game.executable
+    assert window.config.zones[0].name == "Example Game"
+    assert window.config.zones[0].region.display_width == 640
+    assert window.config.zones[0].region.display_height == 480
     window.close()

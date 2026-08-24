@@ -17,6 +17,7 @@ The first time each OCR language is used, PaddleOCR downloads its recognition mo
 1. Choose the game language, then choose English or Thai as the translated language.
 2. Click **+ Add area** above the area table, then drag around the part of the game to watch.
    A selector appears on every connected display; drag within the monitor containing the game text.
+   Alternatively, click **Use game window**, choose a running game, and OnScreenTL will automatically use the full game window each time translation starts. Borderless-windowed mode is recommended.
 3. While translation is stopped, every area remains visible as a dashed editor. Drag inside it to move it, drag its border or corners to resize it, then use **Save**, **Undo**, or **Remove** directly on the area.
 4. Give each area a name and choose **Auto**, **Dialogue**, **Menu / UI**, or **Paragraph / Chat**. Auto is recommended for most screens.
 5. Open **Settings** to choose OCR quality for the active preset, translator, API key, scan intervals, and grouping distance. Keep OCR quality on **Fast** for live gameplay; each preset remembers its own quality.
