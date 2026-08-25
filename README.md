@@ -21,7 +21,7 @@ The first time each OCR language is used, PaddleOCR downloads its recognition mo
    To create focused zones automatically, show the desired game screen and click **Detect areas**. OnScreenTL hides briefly, captures once, and uses local OCR to create up to eight editable suggestions. Existing areas are not replaced without confirmation.
 3. While translation is stopped, every area remains visible as a dashed editor. Drag inside it to move it, drag its border or corners to resize it, then use **Save**, **Undo**, or **Remove** directly on the area.
 4. Give each area a name and choose **Auto**, **Dialogue**, **Menu / UI**, or **Paragraph / Chat**. Auto is recommended for most screens.
-5. Open **Settings** to choose OCR quality for the active preset, translator, API key, scan intervals, and grouping distance. Keep OCR quality on **Fast** for live gameplay; each preset remembers its own quality.
+5. Open **Settings** to choose OCR quality for the active preset, translator, API keys, Roboflow model, scan intervals, and grouping distance. Keep OCR quality on **Fast** for live gameplay; each preset remembers its own quality.
 6. Choose a **Game glossary**. **General** uses only your shared terms, **Lord of Mysteries (LOTM)** adds the bundled English/Thai lore terms, and **Auto-detect game** watches the foreground window title and process name. Manual selection is recommended if the game exposes a generic window name.
 7. Click **Start**. The dashed editors disappear and become click-through translation overlays; stopping restores the editors.
 
@@ -67,16 +67,18 @@ py -3.12 -m venv .venv
 .venv\Scripts\python.exe -m onscreentl
 ```
 
-### Experimental game UI detection
+### Hybrid game UI detection
 
-The optional evaluation tool sends one supplied screenshot to a Roboflow-hosted object-detection model and saves an annotated image plus a JSON timing report. It is not part of live translation and never uploads screenshots unless you run the command explicitly.
+Enter a **Roboflow key** and **Roboflow model** in Settings to enable learned area detection. **Detect areas** asks for confirmation before sending one captured game screenshot to the trained LOTM v4 detector. It accepts `dialogue`, `menu_ui`, `paragraph`, and `quest_list`, ignores the unreliable `auto_text` class, removes substantially overlapping boxes, and falls back to local PaddleOCR when hosted detection is unavailable or finds no reliable areas. Choosing **No** in the confirmation keeps that scan local. Normal live translation is unchanged.
+
+The evaluation tool sends one supplied screenshot to the same detector and saves an annotated image plus a JSON timing report.
 
 ```powershell
 $env:ROBOFLOW_API_KEY = "your-key"
 $env:PYTHONPATH = "src"
-.venv\Scripts\python.exe tools\evaluate_ui_detector.py game-screenshot.png
+.runtime\python312\python.exe tools\evaluate_ui_detector.py game-screenshot.png
 ```
 
-The default model is `game-ui-detection-cjldj/8`; pass `--model project-slug/version` if Roboflow exposes a different trained version. The source dataset is **Game-UI-Detection** by TPs Workspace, licensed under CC BY 4.0: <https://universe.roboflow.com/tps-workspace-ecdmm/game-ui-detection-cjldj>.
+The default model is `lord-of-mysteries-ui-detector/4`. `ROBOFLOW_API_KEY` and `ROBOFLOW_UI_MODEL` environment variables override saved Settings values; the evaluation tool also accepts `--model`. The masked key field is stored locally in `%LOCALAPPDATA%\OnScreenTL\config.json` as plain configuration data, so never add that file or the key to Git.
 
 Runtime settings, logs, and the translation cache are stored under `%LOCALAPPDATA%\OnScreenTL`.

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ctypes
+import os
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -43,6 +44,12 @@ from .training_capture import (
     project_training_screenshot_directory,
     save_training_screenshot,
 )
+from .ui_detection import (
+    DEFAULT_UI_MODEL,
+    RoboflowUiDetector,
+    UiDetectionError,
+    ui_detections_to_suggestions,
+)
 from .worker import TranslationWorker
 
 
@@ -79,12 +86,16 @@ class AreaDetectionWorker(QThread):
         language: str,
         min_confidence: float,
         ocr_profile: str,
+        roboflow_api_key: str = "",
+        roboflow_model: str = DEFAULT_UI_MODEL,
     ) -> None:
         super().__init__()
         self.region = region
         self.language = language
         self.min_confidence = min_confidence
         self.ocr_profile = ocr_profile
+        self.roboflow_api_key = roboflow_api_key.strip()
+        self.roboflow_model = roboflow_model.strip() or DEFAULT_UI_MODEL
 
     def run(self) -> None:
         capture: ScreenCapture | None = None
@@ -99,6 +110,36 @@ class AreaDetectionWorker(QThread):
             self.captured.emit()
             if self.isInterruptionRequested():
                 return
+            if self.roboflow_api_key:
+                self.status.emit("Detecting learned LOTM interface areas...")
+                try:
+                    detector = RoboflowUiDetector(
+                        self.roboflow_api_key,
+                        self.roboflow_model,
+                        timeout_seconds=12.0,
+                    )
+                    learned = ui_detections_to_suggestions(
+                        detector.detect(frame),
+                        frame.shape[1],
+                        frame.shape[0],
+                    )
+                    if learned:
+                        self.detected.emit(
+                            suggestions_to_zones(
+                                learned,
+                                self.region,
+                                frame.shape[1],
+                                frame.shape[0],
+                            )
+                        )
+                        return
+                    self.status.emit(
+                        "No reliable learned areas found; trying local OCR..."
+                    )
+                except (ValueError, UiDetectionError) as error:
+                    self.status.emit(
+                        f"Learned detector unavailable ({error}); trying local OCR..."
+                    )
             self.status.emit("Loading OCR and detecting translation areas...")
             ocr = PaddleOcrEngine(
                 self.language,
@@ -1090,6 +1131,13 @@ class SettingsDialog(QDialog):
         self.api_key_edit = QLineEdit()
         self.api_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
         self.api_key_edit.setPlaceholderText("Required only for DeepL")
+        self.roboflow_api_key_edit = QLineEdit()
+        self.roboflow_api_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.roboflow_api_key_edit.setPlaceholderText(
+            "Optional — enables learned Detect areas"
+        )
+        self.roboflow_model_edit = QLineEdit()
+        self.roboflow_model_edit.setPlaceholderText(DEFAULT_UI_MODEL)
         self.interval_spin = QSpinBox()
         self.interval_spin.setRange(150, 5000)
         self.interval_spin.setSingleStep(50)
@@ -1138,11 +1186,15 @@ class SettingsDialog(QDialog):
         self._select_data(self.speed_combo, config.ocr_profile)
         self._select_data(self.translator_combo, config.translator)
         self.api_key_edit.setText(config.deepl_api_key)
+        self.roboflow_api_key_edit.setText(config.roboflow_api_key)
+        self.roboflow_model_edit.setText(config.roboflow_model)
         self.interval_spin.setValue(config.scan_interval_ms)
         self.ui_interval_spin.setValue(config.ui_scan_interval_ms)
         form.addRow("OCR quality (this preset)", self.speed_combo)
         form.addRow("Translator", self.translator_combo)
         form.addRow("DeepL key", self.api_key_edit)
+        form.addRow("Roboflow key", self.roboflow_api_key_edit)
+        form.addRow("Roboflow model", self.roboflow_model_edit)
         form.addRow("Dialogue scan", self.interval_spin)
         form.addRow("Menu / UI scan", self.ui_interval_spin)
         form.addRow("Grouping distance", grouping_widget)
@@ -1153,7 +1205,9 @@ class SettingsDialog(QDialog):
         note = QLabel(
             "OCR quality is remembered separately for each preset. Fast is recommended "
             "during gameplay. DeepL requires an API key; "
-            "Google is keyless but may be rate-limited. Grouping distance affects "
+            "Google is keyless but may be rate-limited. A saved Roboflow key enables "
+            "learned Detect areas after confirmation; environment variables override "
+            "the saved key and model. Grouping distance affects "
             "Auto and Paragraph / Chat modes. Blue-name filtering is useful for "
             "games that render other players or characters in blue. Capture-visible "
             "overlays work with OBS Display Capture but may be seen by OCR."
@@ -1182,6 +1236,10 @@ class SettingsDialog(QDialog):
         config.translator = str(self.translator_combo.currentData() or "google")
         config.deepl_api_key = self.api_key_edit.text().strip()
         config.scan_interval_ms = self.interval_spin.value()
+        config.roboflow_api_key = self.roboflow_api_key_edit.text().strip()
+        config.roboflow_model = (
+            self.roboflow_model_edit.text().strip() or DEFAULT_UI_MODEL
+        )
         config.ui_scan_interval_ms = self.ui_interval_spin.value()
         config.grouping_distance = self.grouping_slider.value()
         config.ignore_blue_names = self.ignore_blue_names_checkbox.isChecked()
@@ -2167,6 +2225,24 @@ class MainWindow(QMainWindow):
             )
             return
 
+        roboflow_api_key = os.environ.get(
+            "ROBOFLOW_API_KEY", self.config.roboflow_api_key
+        ).strip()
+        roboflow_model = os.environ.get(
+            "ROBOFLOW_UI_MODEL", self.config.roboflow_model
+        ).strip() or DEFAULT_UI_MODEL
+        if roboflow_api_key:
+            answer = QMessageBox.question(
+                self,
+                "Send screenshot to Roboflow?",
+                "Detect areas will send one captured gameplay screenshot to "
+                "Roboflow for LOTM interface detection. The image may include "
+                "anything visible inside the selected game window.\n\n"
+                "Choose No to use local PaddleOCR only.",
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                roboflow_api_key = ""
+
         self._save_all_area_editor_changes()
         self._hide_area_editors()
         self._area_detection_was_visible = self.isVisible()
@@ -2176,6 +2252,8 @@ class MainWindow(QMainWindow):
             str(self.language_combo.currentData() or self.config.source_language),
             self.config.min_confidence,
             self.config.ocr_profile,
+            roboflow_api_key,
+            roboflow_model,
         )
         self.area_detection_worker = worker
         worker.status.connect(self.status_label.setText)
@@ -2183,7 +2261,7 @@ class MainWindow(QMainWindow):
         worker.detected.connect(self._area_detection_ready)
         worker.failed.connect(self._area_detection_failed)
         worker.finished.connect(self._area_detection_finished)
-        self.status_label.setText("Preparing one local screen scan...")
+        self.status_label.setText("Preparing one screen scan...")
         if self._area_detection_was_visible:
             self.hide()
         QTimer.singleShot(180, worker.start)
@@ -2241,7 +2319,7 @@ class MainWindow(QMainWindow):
             self.show()
             self.raise_()
             self.activateWindow()
-        self.status_label.setText("Analyzing the captured screen locally with OCR...")
+        self.status_label.setText("Analyzing the captured game screen...")
 
     def _area_detection_ready(self, zones: list[TranslationZone]) -> None:
         self._area_detection_captured()

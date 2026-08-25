@@ -21,7 +21,11 @@ from onscreentl.models import CaptureRegion, OcrLine, TranslationZone
 from onscreentl.ocr import contains_cjk, parse_paddle_v2, parse_paddle_v3
 from onscreentl.translation import TranslationCache
 from onscreentl.translation import Translator
-from onscreentl.ui_detection import parse_roboflow_detections
+from onscreentl.ui_detection import (
+    UiDetection,
+    parse_roboflow_detections,
+    ui_detections_to_suggestions,
+)
 from onscreentl.training_capture import (
     project_training_screenshot_directory,
     save_training_screenshot,
@@ -90,6 +94,8 @@ def test_config_round_trip(tmp_path: Path) -> None:
         target_language="th",
         glossary_profile="lotm",
         ocr_profile="balanced",
+        roboflow_api_key="saved-roboflow-key",
+        roboflow_model="custom-lotm-detector/5",
         scan_interval_ms=250,
         ui_scan_interval_ms=900,
         overlay_enabled=False,
@@ -107,6 +113,8 @@ def test_config_round_trip(tmp_path: Path) -> None:
     assert loaded.target_language == "th"
     assert loaded.glossary_profile == "lotm"
     assert loaded.ocr_profile == "balanced"
+    assert loaded.roboflow_api_key == "saved-roboflow-key"
+    assert loaded.roboflow_model == "custom-lotm-detector/5"
     assert loaded.scan_interval_ms == 250
     assert loaded.ui_scan_interval_ms == 900
     assert loaded.overlay_enabled is False
@@ -151,6 +159,23 @@ def test_roboflow_ui_predictions_are_normalized_and_clamped() -> None:
     assert detections[0].box == (0, 10, 100, 70)
     assert detections[0].label == "ui popup"
     assert detections[0].confidence == 0.91
+
+
+def test_learned_ui_suggestions_filter_auto_text_and_overlapping_boxes() -> None:
+    detections = [
+        UiDetection((100, 700, 1800, 1000), "dialogue", 0.94),
+        UiDetection((120, 720, 1780, 980), "paragraph", 0.89),
+        UiDetection((50, 80, 500, 330), "quest-list", 0.96),
+        UiDetection((700, 100, 900, 180), "auto_text", 0.99),
+        UiDetection((1200, 100, 1500, 260), "menu ui", 0.49),
+    ]
+
+    suggestions = ui_detections_to_suggestions(detections, 1920, 1080)
+
+    assert [(item.text, item.mode) for item in suggestions] == [
+        ("quest_list", "paragraph"),
+        ("dialogue", "dialogue"),
+    ]
 
 
 def test_local_area_detection_groups_complete_dialogue_lines() -> None:

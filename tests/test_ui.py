@@ -4,13 +4,14 @@ import os
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtWidgets import QApplication, QComboBox
+from PySide6.QtWidgets import QApplication, QComboBox, QLineEdit
 from PySide6.QtCore import QObject, QRect, Qt, Signal
 from PySide6.QtGui import QColor
 
 from onscreentl.config import AppConfig
 from onscreentl.game_detection import GameWindow
-from onscreentl.models import CaptureRegion, OverlayLine, TranslationZone
+from onscreentl.models import CaptureRegion, OcrLine, OverlayLine, TranslationZone
+from onscreentl.ui_detection import UiDetection, UiDetectionError
 from onscreentl.ui import MainWindow, SettingsDialog
 import onscreentl.ui as ui_module
 
@@ -92,6 +93,108 @@ def test_auto_training_capture_starts_immediately_and_can_be_stopped(
     window.close()
 
 
+def test_area_detection_worker_prefers_supported_learned_areas(monkeypatch) -> None:
+    calls: dict[str, object] = {}
+
+    class FakeCapture:
+        def __init__(self, monitor_index: int) -> None:
+            calls["monitor"] = monitor_index
+
+        def grab(self, region):
+            calls["region"] = region
+            return __import__("numpy").zeros((100, 200, 3), dtype="uint8")
+
+        def close(self) -> None:
+            calls["closed"] = True
+
+    class FakeDetector:
+        def __init__(self, api_key, model_id, timeout_seconds):
+            calls["detector"] = (api_key, model_id, timeout_seconds)
+
+        def detect(self, frame):
+            calls["detected_shape"] = frame.shape
+            return [
+                UiDetection((10, 10, 190, 80), "quest_list", 0.96),
+                UiDetection((30, 20, 100, 50), "auto_text", 0.99),
+            ]
+
+    class UnexpectedOcr:
+        def __init__(self, *args, **kwargs):
+            raise AssertionError("Local OCR should not run after learned detection succeeds")
+
+    monkeypatch.setattr(ui_module, "ScreenCapture", FakeCapture)
+    monkeypatch.setattr(ui_module, "RoboflowUiDetector", FakeDetector)
+    monkeypatch.setattr(ui_module, "PaddleOcrEngine", UnexpectedOcr)
+    region = CaptureRegion(20, 40, 400, 200, 0, 0, 200, 100, 1)
+    worker = ui_module.AreaDetectionWorker(
+        region,
+        "ch",
+        0.55,
+        "fast",
+        "secret",
+        "lord-of-mysteries-ui-detector/4",
+    )
+    detected: list[list[TranslationZone]] = []
+    worker.detected.connect(detected.append)
+
+    worker.run()
+
+    assert calls["detector"] == (
+        "secret",
+        "lord-of-mysteries-ui-detector/4",
+        12.0,
+    )
+    assert calls["closed"] is True
+    assert len(detected) == 1
+    assert len(detected[0]) == 1
+    assert detected[0][0].mode == "paragraph"
+    assert detected[0][0].name == "Detected paragraph 1"
+
+
+def test_area_detection_worker_falls_back_to_local_ocr(monkeypatch) -> None:
+    class FakeCapture:
+        def __init__(self, _monitor_index: int) -> None:
+            pass
+
+        def grab(self, _region):
+            return __import__("numpy").zeros((100, 200, 3), dtype="uint8")
+
+        def close(self) -> None:
+            pass
+
+    class FailingDetector:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def detect(self, _frame):
+            raise UiDetectionError("offline")
+
+    class FakeOcr:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def recognize(self, _frame):
+            return [OcrLine((20, 65, 180, 90), "这是一句完整的对话。", 0.99)]
+
+    monkeypatch.setattr(ui_module, "ScreenCapture", FakeCapture)
+    monkeypatch.setattr(ui_module, "RoboflowUiDetector", FailingDetector)
+    monkeypatch.setattr(ui_module, "PaddleOcrEngine", FakeOcr)
+    region = CaptureRegion(0, 0, 200, 100, 0, 0, 200, 100)
+    worker = ui_module.AreaDetectionWorker(
+        region, "ch", 0.55, "fast", "secret", "example/4"
+    )
+    detected: list[list[TranslationZone]] = []
+    statuses: list[str] = []
+    worker.detected.connect(detected.append)
+    worker.status.connect(statuses.append)
+
+    worker.run()
+
+    assert len(detected) == 1
+    assert detected[0][0].mode == "dialogue"
+    assert any("trying local OCR" in status for status in statuses)
+
+
 def test_settings_keep_scan_intervals_and_grouping_distance() -> None:
     _app()
     config = AppConfig(
@@ -101,6 +204,8 @@ def test_settings_keep_scan_intervals_and_grouping_distance() -> None:
         overlay_background_opacity=61,
         overlay_capture_visible=True,
         ignore_blue_names=True,
+        roboflow_api_key="saved-key",
+        roboflow_model="lord-of-mysteries-ui-detector/4",
     )
     dialog = SettingsDialog(config)
 
@@ -109,6 +214,15 @@ def test_settings_keep_scan_intervals_and_grouping_distance() -> None:
     assert dialog.grouping_slider.value() == 35
     assert dialog.ignore_blue_names_checkbox.isChecked()
     assert dialog.capture_visible_checkbox.isChecked()
+    assert dialog.roboflow_api_key_edit.text() == "saved-key"
+    assert (
+        dialog.roboflow_api_key_edit.echoMode()
+        == QLineEdit.EchoMode.Password
+    )
+    assert (
+        dialog.roboflow_model_edit.text()
+        == "lord-of-mysteries-ui-detector/4"
+    )
     assert not hasattr(dialog, "opacity_slider")
 
     dialog.interval_spin.setValue(300)
@@ -116,6 +230,8 @@ def test_settings_keep_scan_intervals_and_grouping_distance() -> None:
     dialog.grouping_slider.setValue(75)
     dialog.ignore_blue_names_checkbox.setChecked(False)
     dialog.capture_visible_checkbox.setChecked(False)
+    dialog.roboflow_api_key_edit.setText("updated-key")
+    dialog.roboflow_model_edit.setText("custom-detector/6")
     dialog.apply_to(config)
 
     assert config.scan_interval_ms == 300
@@ -124,6 +240,8 @@ def test_settings_keep_scan_intervals_and_grouping_distance() -> None:
     assert config.overlay_background_opacity == 61
     assert config.ignore_blue_names is False
     assert config.overlay_capture_visible is False
+    assert config.roboflow_api_key == "updated-key"
+    assert config.roboflow_model == "custom-detector/6"
     dialog.close()
 
 

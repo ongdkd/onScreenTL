@@ -30,6 +30,8 @@ class AppConfig:
     overlay_capture_visible: bool = False
     translator: str = "google"
     deepl_api_key: str = ""
+    roboflow_api_key: str = ""
+    roboflow_model: str = "lord-of-mysteries-ui-detector/4"
     scan_interval_ms: int = 350
     ui_scan_interval_ms: int = 700
     grouping_distance: int = 50
@@ -78,6 +80,11 @@ class AppConfig:
         )
         config.translator = str(data.get("translator", config.translator))
         config.deepl_api_key = str(data.get("deepl_api_key", ""))
+        config.roboflow_api_key = str(data.get("roboflow_api_key", ""))
+        config.roboflow_model = (
+            str(data.get("roboflow_model", config.roboflow_model)).strip()
+            or config.roboflow_model
+        )
         config.scan_interval_ms = _bounded_int(data.get("scan_interval_ms"), 150, 5000, 350)
         if "ocr_profile" not in data and config.scan_interval_ms == 700:
             # Migrate the original MVP default to the lower-latency setting.

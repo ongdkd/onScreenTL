@@ -9,8 +9,22 @@ import urllib.request
 from dataclasses import dataclass
 from typing import Any
 
-DEFAULT_UI_MODEL = "game-ui-detection-cjldj/8"
+from .area_detection import AreaSuggestion
+
+DEFAULT_UI_MODEL = "lord-of-mysteries-ui-detector/4"
 _MODEL_ID = re.compile(r"^[a-zA-Z0-9_-]+/[1-9][0-9]*$")
+_SUPPORTED_CLASS_MODES = {
+    "dialogue": "dialogue",
+    "menu_ui": "ui",
+    "paragraph": "paragraph",
+    "quest_list": "paragraph",
+}
+_CLASS_CONFIDENCE = {
+    "dialogue": 0.45,
+    "menu_ui": 0.50,
+    "paragraph": 0.48,
+    "quest_list": 0.45,
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,8 +67,75 @@ def parse_roboflow_detections(
     return sorted(detections, key=lambda item: item.confidence, reverse=True)
 
 
+def ui_detections_to_suggestions(
+    detections: list[UiDetection],
+    frame_width: int,
+    frame_height: int,
+    max_areas: int = 8,
+) -> list[AreaSuggestion]:
+    """Filter learned UI boxes and remove boxes that substantially overlap."""
+
+    accepted: list[tuple[UiDetection, str, str]] = []
+    for detection in sorted(
+        detections, key=lambda item: item.confidence, reverse=True
+    ):
+        label = _normalized_label(detection.label)
+        mode = _SUPPORTED_CLASS_MODES.get(label)
+        if mode is None or detection.confidence < _CLASS_CONFIDENCE[label]:
+            continue
+        left, top, right, bottom = detection.box
+        if (
+            right - left < 20
+            or bottom - top < 20
+            or right <= 0
+            or bottom <= 0
+            or left >= frame_width
+            or top >= frame_height
+        ):
+            continue
+        candidate = (detection, label, mode)
+        if any(_boxes_duplicate(detection.box, item[0].box) for item in accepted):
+            continue
+        accepted.append(candidate)
+        if len(accepted) >= max_areas:
+            break
+
+    accepted.sort(key=lambda item: (item[0].box[1], item[0].box[0]))
+    return [
+        AreaSuggestion(
+            detection.box,
+            mode,
+            0,
+            label,
+            detection.confidence * 100.0,
+        )
+        for detection, label, mode in accepted
+    ]
+
+
+def _normalized_label(label: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "_", label.strip().casefold()).strip("_")
+
+
+def _boxes_duplicate(
+    first: tuple[int, int, int, int],
+    second: tuple[int, int, int, int],
+) -> bool:
+    intersection = max(0, min(first[2], second[2]) - max(first[0], second[0])) * max(
+        0, min(first[3], second[3]) - max(first[1], second[1])
+    )
+    if intersection <= 0:
+        return False
+    first_area = max(1, (first[2] - first[0]) * (first[3] - first[1]))
+    second_area = max(1, (second[2] - second[0]) * (second[3] - second[1]))
+    union = first_area + second_area - intersection
+    return intersection / union >= 0.45 or intersection / min(
+        first_area, second_area
+    ) >= 0.80
+
+
 class RoboflowUiDetector:
-    """Small hosted-inference adapter used only by the opt-in evaluation tool."""
+    """Small hosted-inference adapter for confirmed scans and evaluation."""
 
     def __init__(
         self,
