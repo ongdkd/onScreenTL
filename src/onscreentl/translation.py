@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 import sqlite3
 import threading
@@ -538,6 +539,7 @@ class Translator:
                 "User-Agent": "OnScreenTL/0.1",
             },
         )
+        logging.info("deepl: one request carrying %d text(s)", len(texts))
         payload = _request_json(request)
         try:
             translated = [

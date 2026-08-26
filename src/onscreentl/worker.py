@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -49,6 +50,41 @@ class _TranslationPayload:
     source: str
     english: str
     by_text: dict[str, str]
+
+
+def _log_grouping(
+    zone: TranslationZone,
+    lines: list[OcrLine],
+    grouping_distance: int,
+) -> None:
+    """Record what OCR read and which lines ended up translated together.
+
+    A sentence broken across cards is almost always a grouping decision, and
+    the decision depends on box geometry that a screenshot cannot show.
+    """
+
+    if not logging.getLogger().isEnabledFor(logging.INFO):
+        return
+    groups = group_ocr_lines(lines, zone.mode, grouping_distance)
+    logging.info(
+        "grouping: %s mode=%s %d line(s) -> %d block(s)",
+        zone.name,
+        zone.mode,
+        len(lines),
+        len(groups),
+    )
+    for number, group in enumerate(groups, start=1):
+        for line in group:
+            left, top, right, bottom = line.box
+            logging.info(
+                "  block %d  box=(%d,%d %dx%d)  %s",
+                number,
+                left,
+                top,
+                right - left,
+                bottom - top,
+                line.text,
+            )
 
 
 class TranslationWorker(QThread):
@@ -204,6 +240,7 @@ class TranslationWorker(QThread):
 
         pending_frames = LatestFrameBuffer()
         settler = TextSettler()
+        holding = [False] * zone_count
         ocr_future: Future[list[OcrLine]] | None = None
         ocr_job: PendingFrame | None = None
         pending_translations: dict[int, tuple[int, list[OcrLine]]] = {}
@@ -355,6 +392,11 @@ class TranslationWorker(QThread):
                         # the previous translation visible and wait for the
                         # text to stop growing, instead of paying for a
                         # translation of every fragment along the way.
+                        if not holding[zone_index]:
+                            holding[zone_index] = True
+                            logging.info(
+                                "settle: %s is revealing text, holding", zone.name
+                            )
                         self.status.emit(
                             f"Watching — {zone.name} is still revealing text"
                         )
@@ -373,6 +415,13 @@ class TranslationWorker(QThread):
                             self.status.emit(f"Watching — no text found in {zone.name}")
                         else:
                             # Replaces an older waiting OCR result for the same zone.
+                            holding[zone_index] = False
+                            logging.info(
+                                "translate: queued %d line(s) in %s",
+                                len(lines),
+                                zone.name,
+                            )
+                            _log_grouping(zone, lines, self.config.grouping_distance)
                             pending_translations[zone_index] = (revision, lines)
 
             for zone_index, (revision, future) in list(active_translations.items()):
