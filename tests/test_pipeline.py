@@ -149,3 +149,91 @@ def test_worker_guard_sequence_translates_exactly_once_per_revealed_line() -> No
     # Nine OCR passes, three translations - and only the first line ever paid
     # for a fragment, because the zone had not yet been seen revealing text.
     assert len(translated) == 3
+
+
+# --- grouping: text split across a row, and sentences broken by wrapping ---
+
+from onscreentl.models import OcrLine
+from onscreentl.pipeline.grouping import _group_source, group_ocr_lines
+
+
+def _source(lines: list[OcrLine], mode: str) -> str:
+    groups = group_ocr_lines(lines, mode, 50)
+    assert len(groups) == 1, f"expected one block, got {len(groups)}"
+    return _group_source(groups[0], mode)
+
+
+def test_a_subtitle_split_across_one_row_is_read_as_one_sentence() -> None:
+    # PaddleOCR reported this subtitle as two boxes on the same row. Grouping
+    # only ever merged downwards, so it became two half-sentences and 迷失
+    # ("become lost") was cut in half at the row break below it.
+    lines = [
+        OcrLine((300, 590, 700, 612), "戴莉：女孩吹着古怪的笛子，像是白骨做的，", 0.95),
+        OcrLine((706, 589, 900, 611), "灵们听见声音就会迷", 0.95),
+        OcrLine((300, 616, 360, 638), "失……", 0.95),
+    ]
+    assert _source(lines, "auto") == (
+        "戴莉：女孩吹着古怪的笛子，像是白骨做的，灵们听见声音就会迷失……"
+    )
+
+
+def test_a_wrapped_paragraph_is_healed_before_translation() -> None:
+    # 廷根 (Tingen) and 公测开启 (open beta launch) are each split by wrapping.
+    lines = [
+        OcrLine((20, 100, 240, 120), "提示：镜中廷根危机四伏，拯救廷", 0.9),
+        OcrLine((20, 124, 240, 144), "根仍将继续，后续主线将在公测", 0.9),
+        OcrLine((20, 148, 140, 168), "开启，敬请期待。", 0.9),
+    ]
+    assert _source(lines, "paragraph") == (
+        "提示：镜中廷根危机四伏，拯救廷根仍将继续，后续主线将在公测开启，敬请期待。"
+    )
+
+
+def test_a_form_pairs_each_label_with_its_value_and_breaks_between_rows() -> None:
+    lines = [
+        OcrLine((100, 100, 150, 122), "姓名", 0.95),
+        OcrLine((230, 99, 400, 121), "哈利·弗尔德", 0.95),
+        OcrLine((100, 140, 150, 162), "职业", 0.95),
+        OcrLine((230, 139, 350, 161), "普通市民", 0.95),
+    ]
+    # Each row is a complete record, so rows never run on into one another
+    # even though neither ends in punctuation.
+    assert _source(lines, "paragraph") == "姓名 哈利·弗尔德\n职业 普通市民"
+
+
+def test_a_value_box_sitting_a_pixel_higher_still_reads_after_its_label() -> None:
+    # Reading order is clustered by overlap, not by bucketing the top edge,
+    # so a value whose box starts higher than its label cannot sort ahead.
+    lines = [
+        OcrLine((100, 100, 150, 122), "姓名", 0.95),
+        OcrLine((230, 96, 400, 118), "哈利·弗尔德", 0.95),
+    ]
+    # One row on its own cannot prove a table, so the pieces simply join in
+    # order; what matters is that the label still comes first.
+    assert _source(lines, "paragraph") == "姓名哈利·弗尔德"
+
+
+def test_text_far_apart_on_one_row_stays_separate() -> None:
+    # Two unrelated readouts at opposite ends of a HUD row are not one phrase.
+    lines = [
+        OcrLine((0, 100, 60, 122), "生命", 0.95),
+        OcrLine((600, 100, 660, 122), "法力", 0.95),
+    ]
+    assert len(group_ocr_lines(lines, "auto", 50)) == 2
+
+
+def test_a_finished_sentence_still_starts_a_new_line() -> None:
+    lines = [
+        OcrLine((20, 100, 240, 120), "他说的是真的吗。", 0.9),
+        OcrLine((20, 124, 240, 144), "我不知道。", 0.9),
+    ]
+    assert _source(lines, "paragraph") == "他说的是真的吗。\n我不知道。"
+
+
+def test_menu_mode_keeps_every_line_on_its_own() -> None:
+    lines = [
+        OcrLine((100, 100, 150, 122), "开始游戏", 0.95),
+        OcrLine((100, 140, 150, 162), "退出", 0.95),
+    ]
+    # Menu / UI never groups, so nothing is joined or rewrapped.
+    assert len(group_ocr_lines(lines, "ui", 50)) == 2
