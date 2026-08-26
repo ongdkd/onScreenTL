@@ -33,6 +33,7 @@ from .pipeline.keys import (
     ocr_layout_matches,
     ocr_text_key,
 )
+from .pipeline.settling import TextSettler
 from .pipeline.scheduling import (
     translation_parallelism,
     zone_safety_refresh_seconds,
@@ -202,6 +203,7 @@ class TranslationWorker(QThread):
         latest_lines: list[list[OcrLine]] = [[] for _ in range(zone_count)]
 
         pending_frames = LatestFrameBuffer()
+        settler = TextSettler()
         ocr_future: Future[list[OcrLine]] | None = None
         ocr_job: PendingFrame | None = None
         pending_translations: dict[int, tuple[int, list[OcrLine]]] = {}
@@ -246,6 +248,7 @@ class TranslationWorker(QThread):
                     continue
                 pending_frames.discard(zone_index)
                 pending_translations.pop(zone_index, None)
+                settler.reset(zone_index)
                 reference_frames[zone_index] = None
                 last_ocr_at[zone_index] = float("-inf")
                 last_text_keys[zone_index] = None
@@ -347,6 +350,14 @@ class TranslationWorker(QThread):
                             last_layout_keys[zone_index] = layout_key
                             self._emit_payload(zone_index, payload)
                         self.status.emit(f"Watching — text unchanged in {zone.name}")
+                    elif not settler.observe(zone_index, text_key, now):
+                        # The line is still being typed onto the screen. Keep
+                        # the previous translation visible and wait for the
+                        # text to stop growing, instead of paying for a
+                        # translation of every fragment along the way.
+                        self.status.emit(
+                            f"Watching — {zone.name} is still revealing text"
+                        )
                     else:
                         text_revisions[zone_index] += 1
                         revision = text_revisions[zone_index]
