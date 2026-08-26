@@ -712,7 +712,14 @@ def test_dense_overlay_labels_stay_separate_without_overlap(monkeypatch) -> None
     window.close()
 
 
-def test_dialogue_title_and_name_share_readable_nameplate(monkeypatch) -> None:
+def test_a_speaker_name_is_folded_into_the_dialogue_box(monkeypatch) -> None:
+    """The nameplate belongs in the box, not floating above it.
+
+    The game draws a speaker's title and name as their own elements above the
+    dialogue, which arrived as separate cards over the scene. A title, a name
+    and the line spoken read as one thing, so they share one box.
+    """
+
     window = _window(monkeypatch)
     overlay = window.overlays[0]
     overlay.set_lines(
@@ -725,10 +732,10 @@ def test_dialogue_title_and_name_share_readable_nameplate(monkeypatch) -> None:
 
     layout = overlay._layout_targets()
 
-    assert len(layout) == 2
-    assert layout[0][1] == "Mr. 'Star'\nลีโอนาร์ด"
-    assert layout[0][0].width() >= 120
-    assert not layout[0][0].intersects(layout[1][0])
+    assert len(layout) == 1
+    assert layout[0][1] == (
+        "Mr. 'Star'\nลีโอนาร์ด\nนี่คือกัปตันของ Black Thorns…"
+    )
     window.close()
 
 
@@ -868,4 +875,66 @@ def test_auto_game_button_uses_selected_window(monkeypatch) -> None:
     assert window.config.zones[0].name == "Example Game"
     assert window.config.zones[0].region.display_width == 640
     assert window.config.zones[0].region.display_height == 480
+    window.close()
+
+
+def test_a_crowded_quest_panel_spills_outside_its_area(monkeypatch) -> None:
+    """Translations may leave the area that produced them.
+
+    The quest panel in Lord of Mysteries is about 230x178. English runs far
+    longer than the Chinese it replaces, so while cards were confined to that
+    box the only way to fit five of them was to shrink each one until the
+    panel became an unreadable pile. They can now use the screen around it.
+    """
+
+    _app()
+    monkeypatch.setattr(AppConfig, "save", lambda self, path=None: None)
+    panel = CaptureRegion(40, 60, 230, 178, 40, 60, 270, 238)
+    window = MainWindow(
+        AppConfig(zones=[TranslationZone(panel, "paragraph", "Quest panel")])
+    )
+    overlay = window.overlays[0]
+    overlay.set_lines(
+        [
+            OverlayLine((4, 4, 226, 24), "To be continued"),
+            OverlayLine((4, 30, 226, 50), "Tip: Tingen in the mirror is fraught with danger."),
+            OverlayLine((4, 56, 226, 76), "Saving Tingen will continue in the open beta."),
+            OverlayLine((4, 82, 226, 102), "Dreams come true (F)"),
+            OverlayLine((4, 108, 226, 128), "Tip: Use the [spirit channeling] skill"),
+        ]
+    )
+
+    layout = overlay._layout_targets()
+    assert len(layout) == 5, "every line must still get a card"
+
+    # The overlay covers the whole monitor, not the 230x178 area.
+    assert overlay.width() > panel.display_width
+    assert overlay.height() > panel.display_height
+
+    area = QRect(0, 0, panel.display_width, panel.display_height)
+    area.moveTo(panel.display_x, panel.display_y)
+    assert any(
+        not area.contains(rectangle) for rectangle, _ in layout
+    ), "a panel this small cannot hold five English cards without spilling"
+
+    for index, (rectangle, _) in enumerate(layout):
+        for other, _ in layout[index + 1:]:
+            assert not rectangle.intersects(other), "cards must not pile up"
+
+    window.close()
+
+
+def test_every_card_on_a_screen_shares_one_text_size(monkeypatch) -> None:
+    window = _window(monkeypatch)
+    overlay = window.overlays[0]
+    overlay.set_lines(
+        [
+            OverlayLine((10, 5, 120, 25), "Short"),
+            OverlayLine((10, 30, 340, 50), "A considerably longer line of dialogue than the first"),
+        ]
+    )
+
+    # One scale for the whole screen, rather than each card shrinking alone.
+    assert overlay._font().pointSize() == overlay._type_scale()
+    assert 11 <= overlay._font().pointSize() <= 24
     window.close()

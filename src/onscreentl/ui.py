@@ -2,11 +2,22 @@ from __future__ import annotations
 
 import ctypes
 import os
+import time
 from dataclasses import dataclass, replace
 from pathlib import Path
+from statistics import median
 
 from PySide6.QtCore import QPoint, QRect, QThread, QTimer, Qt, Signal
-from PySide6.QtGui import QBrush, QColor, QFont, QGuiApplication, QPainter, QPen, QScreen
+from PySide6.QtGui import (
+    QBrush,
+    QColor,
+    QFont,
+    QFontMetrics,
+    QGuiApplication,
+    QPainter,
+    QPen,
+    QScreen,
+)
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -35,6 +46,8 @@ from PySide6.QtWidgets import (
 from .area_detection import propose_translation_areas, suggestions_to_zones
 from .capture import ScreenCapture
 from .config import AppConfig
+from .overlay.cards import Card, CardTarget, CardTracker
+from .overlay.layout import clamp_to_bounds, resolve_collisions
 from .game_detection import GameWindow, find_game_window, list_game_windows
 from .glossaries import GLOSSARY_PROFILE_CHOICES
 from .models import CaptureRegion, OverlayLine, TranslationZone
@@ -660,24 +673,44 @@ class PresetIndicator(QWidget):
             pass
 
 
-@dataclass(slots=True)
-class _OverlayCardLine:
-    order: int
-    text: str
+def _as_box(rect: QRect) -> tuple[int, int, int, int]:
+    return (rect.left(), rect.top(), rect.left() + rect.width(), rect.top() + rect.height())
 
 
-@dataclass(slots=True)
-class _OverlayCard:
-    rectangle: QRect
-    lines: list[_OverlayCardLine]
-    compact: bool = False
+def _as_rect(box: tuple[int, int, int, int]) -> QRect:
+    return QRect(box[0], box[1], box[2] - box[0], box[3] - box[1])
+
+
+def _clamp(rect: QRect, bounds: QRect) -> QRect:
+    if rect.isEmpty() or bounds.isEmpty():
+        return QRect()
+    return _as_rect(clamp_to_bounds(_as_box(rect), _as_box(bounds)))
 
 
 class TranslationOverlay(QWidget):
+    """Draws one zone's translations anywhere on the monitor holding it.
+
+    The widget covers the whole screen rather than the zone it belongs to.
+    English and Thai run reliably longer than the Chinese or Japanese they
+    replace, and while a card was confined to its zone the only way to make a
+    sentence fit was to shrink it - which is why a small quest panel ended up
+    a pile of unreadable boxes. Cards are still anchored to the text they
+    translate; they can simply spill past the zone edge to find room.
+    """
+
+    FADE_SECONDS = 0.10
+    HOLD_SECONDS = 0.25
+
     def __init__(self) -> None:
         super().__init__()
         self._zone: TranslationZone | None = None
         self._lines: list[OverlayLine] = []
+        self._cards: list[Card] = []
+        self._tracker = CardTracker(
+            hold_seconds=self.HOLD_SECONDS, fade_seconds=self.FADE_SECONDS
+        )
+        self._origin = QPoint(0, 0)
+        self._font_size = 14
         self._display_enabled = True
         self._capture_visible = False
         self._background_alpha = round(255 * 0.28)
@@ -690,6 +723,11 @@ class TranslationOverlay(QWidget):
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        self._animation = QTimer(self)
+        self._animation.setInterval(33)
+        self._animation.timeout.connect(self._animate)
+
+    # --- configuration ---------------------------------------------------
 
     def configure(
         self,
@@ -700,14 +738,28 @@ class TranslationOverlay(QWidget):
         self._zone = zone
         self.set_background_opacity(background_opacity)
         self.set_capture_visible(capture_visible)
-        region = zone.region
-        self.setGeometry(
-            region.display_x,
-            region.display_y,
-            region.display_width,
-            region.display_height,
-        )
+        geometry = self._screen_geometry(zone)
+        self._origin = geometry.topLeft()
+        self.setGeometry(geometry)
+        self._tracker.clear()
+        self._cards = []
         self.update()
+
+    @staticmethod
+    def _screen_geometry(zone: TranslationZone) -> QRect:
+        screens = list(QGuiApplication.screens())
+        index = zone.region.monitor_index
+        screen = screens[index] if 0 <= index < len(screens) else None
+        if screen is None:
+            screen = QGuiApplication.primaryScreen()
+        if screen is None:
+            return QRect(
+                zone.region.display_x,
+                zone.region.display_y,
+                zone.region.display_width,
+                zone.region.display_height,
+            )
+        return screen.geometry()
 
     def set_background_opacity(self, opacity: int) -> None:
         opacity = max(0, min(80, int(opacity)))
@@ -723,20 +775,31 @@ class TranslationOverlay(QWidget):
 
     def set_display_enabled(self, enabled: bool) -> None:
         self._display_enabled = bool(enabled)
-        if not self._display_enabled or not self._lines:
+        if not self._display_enabled or not self._cards:
+            self._animation.stop()
             self.hide()
             return
         self._show_translation()
 
+    # --- content ---------------------------------------------------------
+
     def set_lines(self, lines: list[OverlayLine]) -> None:
         self._lines = list(lines)
-        if not self._lines:
-            self.hide()
-            return
-        if not self._display_enabled:
+        self._font_size = self._type_scale()
+        self._cards = self._track_cards()
+        if not self._display_enabled or not self._cards:
+            self._animation.stop()
             self.hide()
             return
         self._show_translation()
+        self._animation.start()
+
+    def clear(self) -> None:
+        self._lines.clear()
+        self._cards = []
+        self._tracker.clear()
+        self._animation.stop()
+        self.hide()
 
     def _show_translation(self) -> None:
         self.show()
@@ -744,279 +807,293 @@ class TranslationOverlay(QWidget):
         self.update()
         QTimer.singleShot(0, self._apply_windows_overlay_flags)
 
-    def clear(self) -> None:
-        self._lines.clear()
-        self.hide()
+    def _animate(self) -> None:
+        """Repaint while anything is fading, then go quiet again."""
 
-    def paintEvent(self, event: object) -> None:
-        del event
-        if self._zone is None:
+        now = time.monotonic()
+        if not self._cards:
+            self._animation.stop()
+            self.hide()
             return
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        text_flags = Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap
+        if all(self._opacity(card, now) <= 0 for card in self._cards):
+            self._cards = []
+            self._animation.stop()
+            self.hide()
+            return
+        self.update()
+        settled = all(
+            card.missing_since is None and now - card.first_seen >= self.FADE_SECONDS
+            for card in self._cards
+        )
+        if settled:
+            self._animation.stop()
 
-        cards = self._layout_cards()
-        for card in cards:
-            target = card.rectangle
-            text = self._card_text(card.lines)
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QColor(3, 8, 18, self._background_alpha))
-            painter.drawRoundedRect(target, 6, 6)
+    def _opacity(self, card: Card, now: float) -> float:
+        return card.opacity(now, self.FADE_SECONDS, self.HOLD_SECONDS)
 
-            text_rect = target.adjusted(6, 3, -6, -3)
-            font = self._fit_font(painter, text_rect, text)
-            painter.setFont(font)
-            painter.setPen(QColor(0, 0, 0, 210))
-            painter.drawText(text_rect.translated(1, 1), text_flags, text)
-            painter.setPen(QColor("#f8fafc"))
-            painter.drawText(text_rect, text_flags, text)
+    # --- layout ----------------------------------------------------------
 
-    def _layout_targets(self) -> list[tuple[QRect, str]]:
-        return [
-            (card.rectangle, self._card_text(card.lines))
-            for card in self._layout_cards()
-        ]
+    def _track_cards(self) -> list[Card]:
+        """Fold this payload into the cards already on screen, then place them."""
 
-    def _layout_cards(self) -> list[_OverlayCard]:
-        entries: list[_OverlayCard] = []
-        for index, line in enumerate(self._lines):
-            target = self._target_rect(line)
-            if target.isEmpty() or not line.text.strip():
+        font = self._font()
+        targets: list[CardTarget] = []
+        for text, source, role in self._nameplates():
+            desired = self._desired_rect(text, source, font)
+            if desired.isEmpty():
                 continue
-            target = self._ensure_text_height(target, line.text)
-            compact = self._is_compact_dialogue_label(line)
-            card_line = _OverlayCardLine(index, line.text.strip())
-            if compact and entries and entries[-1].compact:
-                previous = entries[-1]
-                previous_source = self._source_rect(
-                    self._lines[previous.lines[-1].order]
+            targets.append(
+                CardTarget(
+                    text=text,
+                    source_box=_as_box(source),
+                    desired_rect=_as_box(desired),
+                    role=role,
                 )
-                current_source = self._source_rect(line)
-                y_delta = current_source.center().y() - previous_source.center().y()
-                x_delta = abs(
-                    current_source.center().x() - previous_source.center().x()
-                )
-                stacked = (
-                    y_delta >= min(current_source.height(), previous_source.height()) * 0.5
-                    and y_delta <= max(current_source.height(), previous_source.height()) * 2.5
-                    and x_delta <= max(current_source.width(), previous_source.width()) * 0.75
-                )
-                if stacked:
-                    combined_lines = [*previous.lines, card_line]
-                    combined = previous.rectangle.united(target)
-                    preferred_height = min(
-                        self.height(), max(34, len(combined_lines) * 18 + 8)
-                    )
-                    center_y = combined.center().y()
-                    combined.setHeight(preferred_height)
-                    combined.moveTop(center_y - preferred_height // 2)
-                    combined = self._ensure_text_height(
-                        combined, self._card_text(combined_lines)
-                    )
-                    entries[-1] = _OverlayCard(combined, combined_lines, True)
-                    continue
-            entries.append(_OverlayCard(target, [card_line], compact))
-
-        # Keep every translation independent. Each card starts at its source
-        # position and moves only as far as needed to clear cards already laid
-        # out in reading order.
-        bounds = self.rect().adjusted(2, 2, -2, -2)
-        placed: list[_OverlayCard] = []
-        for card in sorted(
-            entries, key=lambda item: (item.rectangle.top(), item.rectangle.left())
-        ):
-            rectangle = self._nearest_free_rect(
-                card.rectangle,
-                [item.rectangle for item in placed],
-                bounds,
-            )
-            placed.append(_OverlayCard(rectangle, card.lines, card.compact))
-        return placed
-
-    @staticmethod
-    def _card_text(lines: list[_OverlayCardLine]) -> str:
-        ordered = sorted(lines, key=lambda line: line.order)
-        return "\n".join(line.text for line in ordered)
-
-    def _nearest_free_rect(
-        self,
-        desired: QRect,
-        occupied: list[QRect],
-        bounds: QRect,
-    ) -> QRect:
-        desired = self._clamp_rect(desired, bounds)
-        gap = 4
-
-        def is_free(candidate: QRect) -> bool:
-            padded = candidate.adjusted(-gap, -gap, gap, gap)
-            return all(not padded.intersects(rectangle) for rectangle in occupied)
-
-        if is_free(desired):
-            return desired
-
-        candidates: dict[tuple[int, int], QRect] = {}
-
-        def add_candidate(left: int, top: int) -> None:
-            candidate = QRect(left, top, desired.width(), desired.height())
-            candidate = self._clamp_rect(candidate, bounds)
-            candidates[(candidate.left(), candidate.top())] = candidate
-
-        add_candidate(desired.left(), desired.top())
-        for rectangle in occupied:
-            above = rectangle.top() - desired.height() - gap
-            below = rectangle.bottom() + gap + 1
-            left = rectangle.left() - desired.width() - gap
-            right = rectangle.right() + gap + 1
-            add_candidate(desired.left(), above)
-            add_candidate(desired.left(), below)
-            add_candidate(left, desired.top())
-            add_candidate(right, desired.top())
-            add_candidate(left, above)
-            add_candidate(right, above)
-            add_candidate(left, below)
-            add_candidate(right, below)
-
-        def distance(candidate: QRect) -> tuple[int, int, int]:
-            x_distance = candidate.center().x() - desired.center().x()
-            y_distance = candidate.center().y() - desired.center().y()
-            return (
-                x_distance * x_distance + y_distance * y_distance,
-                abs(y_distance),
-                abs(x_distance),
             )
 
-        for candidate in sorted(candidates.values(), key=distance):
-            if is_free(candidate):
-                return candidate
+        previous = {card.identity: card.rect for card in self._tracker.cards}
+        now = time.monotonic()
+        cards = self._tracker.update(targets, now)
+        bounds = _as_box(self.rect().adjusted(2, 2, -2, -2))
+        # Cards that stayed put hold their place. Anything new, moved, or
+        # grown looks for room again - a card that grew where it stood would
+        # otherwise settle on top of its neighbour.
+        settled = [
+            card.rect for card in cards if previous.get(card.identity) == card.rect
+        ]
+        for card in cards:
+            if previous.get(card.identity) != card.rect:
+                card.rect = resolve_collisions(card.rect, settled, bounds)
+                settled.append(card.rect)
+        return cards
 
-        # Dense pages occasionally need a broader search. Scan a compact grid
-        # and select the available position closest to the source label.
-        maximum_left = bounds.right() - desired.width() + 1
-        maximum_top = bounds.bottom() - desired.height() + 1
-        step = 8
-        x_positions = list(range(bounds.left(), maximum_left + 1, step))
-        y_positions = list(range(bounds.top(), maximum_top + 1, step))
-        if not x_positions or x_positions[-1] != maximum_left:
-            x_positions.append(maximum_left)
-        if not y_positions or y_positions[-1] != maximum_top:
-            y_positions.append(maximum_top)
-        best: QRect | None = None
-        best_distance: tuple[int, int, int] | None = None
-        for top in y_positions:
-            for left in x_positions:
-                candidate = QRect(left, top, desired.width(), desired.height())
-                if not is_free(candidate):
-                    continue
-                candidate_distance = distance(candidate)
-                if best_distance is None or candidate_distance < best_distance:
-                    best = candidate
-                    best_distance = candidate_distance
-        return best if best is not None else desired
+    def _font(self) -> QFont:
+        return QFont("Segoe UI", self._font_size, QFont.Weight.DemiBold)
 
-    def _ensure_text_height(self, rectangle: QRect, text: str) -> QRect:
+    def _type_scale(self) -> int:
+        """One size for every card on this screen.
+
+        The starting point is the game's own text height, measured on the
+        lines as OCR read them - not on a folded nameplate, whose box spans
+        the speaker and everything they said and would read far too large.
+        The size then steps down until no single card would blanket the
+        screen, so one long sentence cannot swallow the scene.
+        """
+
+        heights = [
+            self._source_rect(line).height()
+            for line in self._lines
+            if line.text.strip()
+        ]
+        heights = [height for height in heights if height > 0]
+        if not heights:
+            return 14
+        size = max(11, min(24, round(median(heights) * 0.62)))
         bounds = self.rect().adjusted(2, 2, -2, -2)
         if bounds.isEmpty():
-            return QRect()
-        rectangle = self._clamp_rect(rectangle, bounds)
-        usable_width = max(20, rectangle.width() - 12)
-        characters_per_line = max(8, usable_width // 7)
-        visual_lines = sum(
-            max(1, (len(part) + characters_per_line - 1) // characters_per_line)
-            for part in (text.splitlines() or [text])
-        )
-        needed_height = min(bounds.height(), max(rectangle.height(), visual_lines * 16 + 8))
-        if needed_height > rectangle.height():
-            center_y = rectangle.center().y()
-            rectangle.setHeight(needed_height)
-            rectangle.moveTop(center_y - needed_height // 2)
-        return self._clamp_rect(rectangle, bounds)
+            return size
+        budget = max(90, round(bounds.height() * 0.32))
+        while size > 11 and self._tallest_card(size, bounds) > budget:
+            size -= 1
+        return size
 
-    def _target_rect(self, line: OverlayLine) -> QRect:
-        target = self._source_rect(line)
-        if target.isEmpty() or self._zone is None:
-            return QRect()
-        if self._zone.mode == "dialogue":
-            if self._is_compact_dialogue_label(line):
-                minimum_width = min(
-                    self.width(), max(120, len(line.text.strip()) * 10 + 24)
-                )
-                if target.width() < minimum_width:
-                    center_x = target.center().x()
-                    target.setLeft(center_x - minimum_width // 2)
-                    target.setWidth(minimum_width)
-                minimum_height = min(self.height(), max(34, target.height()))
-            else:
-                minimum_height = min(self.height(), max(36, target.height()))
-            if target.height() < minimum_height:
-                target.setTop(max(0, target.center().y() - minimum_height // 2))
-                target.setHeight(minimum_height)
-            target = target.adjusted(-5, -2, 5, 2)
-        else:
-            minimum_width = min(self.width(), max(72, len(line.text) * 7))
-            if target.width() < minimum_width:
-                center = target.center().x()
-                target.setLeft(center - minimum_width // 2)
-                target.setWidth(minimum_width)
-            target = target.adjusted(-3, -2, 3, 2)
-        return self._clamp_rect(target, self.rect().adjusted(2, 2, -2, -2))
+    def _tallest_card(self, size: int, bounds: QRect) -> int:
+        """Height of the biggest card, were everything set at ``size``."""
 
-    def _is_compact_dialogue_label(self, line: OverlayLine) -> bool:
+        metrics = QFontMetrics(QFont("Segoe UI", size, QFont.Weight.DemiBold))
+        flags = Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap
+        tallest = 0
+        for text, source, _ in self._nameplates():
+            width = self._card_width(text, source, metrics, bounds)
+            measured = metrics.boundingRect(
+                QRect(0, 0, max(20, width - 12), 10000), flags, text
+            )
+            tallest = max(tallest, measured.height() + 10)
+        return tallest
+
+    def _nameplates(self) -> list[tuple[str, QRect, str]]:
+        """Resolve lines to drawable text, joining a speaker title to its name.
+
+        A dialogue speaker whose title sits directly above their name reads as
+        one nameplate, so the two are combined before anything is tracked and
+        the pair keeps a single identity from frame to frame.
+        """
+
+        resolved: list[tuple[str, QRect, str, bool]] = []
+        for line in self._lines:
+            text = line.text.strip()
+            if not text:
+                continue
+            source = self._source_rect(line)
+            if source.isEmpty():
+                continue
+            compact = self._is_compact_speaker(line, source)
+            if compact and resolved and resolved[-1][3]:
+                previous_text, previous_rect, previous_role, _ = resolved[-1]
+                if self._stacked(previous_rect, source):
+                    resolved[-1] = (
+                        previous_text + "\n" + text,
+                        previous_rect.united(source),
+                        previous_role,
+                        True,
+                    )
+                    continue
+            resolved.append((text, source, line.role, compact))
+        return [
+            (text, rect, role)
+            for text, rect, role, _ in self._fold_speakers(resolved)
+        ]
+
+    def _fold_speakers(
+        self, resolved: list[tuple[str, QRect, str, bool]]
+    ) -> list[tuple[str, QRect, str, bool]]:
+        """Put a speaker's name inside the box holding what they said.
+
+        The game draws the nameplate as its own element above the dialogue,
+        so it arrived as its own card floating over the scene. Read together
+        they are one thing, and one box is both tidier and less to cover.
+        """
+
+        if self._zone is None or self._zone.mode != "dialogue":
+            return resolved
+        folded: list[tuple[str, QRect, str, bool]] = []
+        index = 0
+        while index < len(resolved):
+            text, rect, role, compact = resolved[index]
+            if role == "speaker" and index + 1 < len(resolved):
+                spoken, spoken_rect, spoken_role, _ = resolved[index + 1]
+                if spoken_role != "speaker" and self._speaks(rect, spoken_rect):
+                    folded.append(
+                        (
+                            text + chr(10) + spoken,
+                            rect.united(spoken_rect),
+                            "text",
+                            False,
+                        )
+                    )
+                    index += 2
+                    continue
+            folded.append((text, rect, role, compact))
+            index += 1
+        return folded
+
+    @staticmethod
+    def _speaks(nameplate: QRect, spoken: QRect) -> bool:
+        gap = spoken.top() - nameplate.bottom()
+        return -nameplate.height() * 0.4 <= gap <= max(48, nameplate.height() * 2.5)
+
+    def _is_compact_speaker(self, line: OverlayLine, source: QRect) -> bool:
         if self._zone is None or self._zone.mode != "dialogue":
             return False
-        source = self._source_rect(line)
         text = " ".join(line.text.split())
         return bool(
             line.role == "speaker"
             and text
             and "\n" not in line.text
             and len(text) <= 32
-            and source.width() <= self.width() * 0.55
+            and source.width() <= self._zone.region.display_width * 0.55
         )
 
+    @staticmethod
+    def _stacked(previous: QRect, current: QRect) -> bool:
+        vertical = current.center().y() - previous.center().y()
+        horizontal = abs(current.center().x() - previous.center().x())
+        return (
+            vertical >= min(current.height(), previous.height()) * 0.5
+            and vertical <= max(current.height(), previous.height()) * 2.5
+            and horizontal <= max(current.width(), previous.width()) * 0.75
+        )
+
+    @staticmethod
+    def _card_width(
+        text: str, source: QRect, metrics: QFontMetrics, bounds: QRect
+    ) -> int:
+        """Choose a width that spreads the text sideways before stacking it.
+
+        A subtitle held to half the screen wraps into a tall block that covers
+        the scene. Given room to run wide it lands in one or two lines, which
+        is both easier to read and less of the game hidden.
+        """
+
+        widest = max(
+            (metrics.horizontalAdvance(part) for part in text.split(chr(10)) if part),
+            default=0,
+        )
+        limit = max(200, round(bounds.width() * 0.75))
+        padding = 24
+        rows = max(1, -(-(widest + padding) // limit))
+        wanted = -(-widest // rows) + padding
+        return max(180, min(limit, max(source.width(), wanted)))
+
+    def _desired_rect(self, text: str, source: QRect, font: QFont) -> QRect:
+        """Where this translation wants to sit, sized by real text metrics."""
+
+        if source.isEmpty():
+            return QRect()
+        bounds = self.rect().adjusted(2, 2, -2, -2)
+        if bounds.isEmpty():
+            return QRect()
+        metrics = QFontMetrics(font)
+        flags = Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap
+        width = self._card_width(text, source, metrics, bounds)
+        measured = metrics.boundingRect(
+            QRect(0, 0, max(20, width - 12), 10000), flags, text
+        )
+        height = max(source.height(), measured.height() + 10)
+        rect = QRect(0, 0, width, min(height, bounds.height()))
+        rect.moveCenter(source.center())
+        return _clamp(rect, bounds)
+
     def _source_rect(self, line: OverlayLine) -> QRect:
+        """Map a zone-local OCR box onto this screen."""
+
         if self._zone is None:
             return QRect()
         region = self._zone.region
         if region.width <= 0 or region.height <= 0:
             return QRect()
-        x_scale = self.width() / region.width
-        y_scale = self.height() / region.height
+        x_scale = region.display_width / region.width
+        y_scale = region.display_height / region.height
         left, top, right, bottom = line.box
-        target = QRect(
-            round(left * x_scale),
-            round(top * y_scale),
+        rect = QRect(
+            round(region.display_x - self._origin.x() + left * x_scale),
+            round(region.display_y - self._origin.y() + top * y_scale),
             max(1, round((right - left) * x_scale)),
             max(1, round((bottom - top) * y_scale)),
         )
-        return self._clamp_rect(target, self.rect().adjusted(2, 2, -2, -2))
+        return _clamp(rect, self.rect().adjusted(2, 2, -2, -2))
 
-    @staticmethod
-    def _clamp_rect(rectangle: QRect, bounds: QRect) -> QRect:
-        if rectangle.isEmpty() or bounds.isEmpty():
-            return QRect()
-        rectangle = QRect(rectangle)
-        rectangle.setWidth(min(rectangle.width(), bounds.width()))
-        rectangle.setHeight(min(rectangle.height(), bounds.height()))
-        rectangle.moveLeft(
-            max(bounds.left(), min(rectangle.left(), bounds.right() - rectangle.width() + 1))
-        )
-        rectangle.moveTop(
-            max(bounds.top(), min(rectangle.top(), bounds.bottom() - rectangle.height() + 1))
-        )
-        return rectangle
+    def _layout_targets(self) -> list[tuple[QRect, str]]:
+        """Every card and where it sits, regardless of how far its fade has run."""
 
-    @staticmethod
-    def _fit_font(painter: QPainter, rectangle: QRect, text: str) -> QFont:
-        maximum = min(26, max(11, round(rectangle.height() * 0.48)))
+        return [(_as_rect(card.rect), card.text) for card in self._cards]
+
+    # --- painting --------------------------------------------------------
+
+    def paintEvent(self, event: object) -> None:
+        del event
+        if self._zone is None or not self._cards:
+            return
+        now = time.monotonic()
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setFont(self._font())
         flags = Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap
-        for size in range(maximum, 9, -1):
-            font = QFont("Segoe UI", size, QFont.Weight.DemiBold)
-            painter.setFont(font)
-            measured = painter.fontMetrics().boundingRect(rectangle, flags, text)
-            if measured.width() <= rectangle.width() and measured.height() <= rectangle.height():
-                return font
-        return QFont("Segoe UI", 9, QFont.Weight.DemiBold)
+        for card in self._cards:
+            alpha = self._opacity(card, now)
+            if alpha <= 0:
+                continue
+            painter.setOpacity(alpha)
+            target = _as_rect(card.rect)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(3, 8, 18, self._background_alpha))
+            painter.drawRoundedRect(target, 6, 6)
+            text_rect = target.adjusted(6, 3, -6, -3)
+            painter.setPen(QColor(0, 0, 0, 210))
+            painter.drawText(text_rect.translated(1, 1), flags, card.text)
+            painter.setPen(QColor("#f8fafc"))
+            painter.drawText(text_rect, flags, card.text)
+        painter.setOpacity(1.0)
 
     def _apply_windows_overlay_flags(self) -> None:
         if not self.isVisible():
@@ -1072,21 +1149,16 @@ class ObsTranslationOutput(QWidget):
             return
         x_scale = self.width() / screen_geometry.width()
         y_scale = self.height() / screen_geometry.height()
+        del x_scale, y_scale
+        target = QRect(0, 0, self.width(), self.height())
         for zone, overlay in zip(self._zones, self._overlays):
             if (
                 zone.region.monitor_index != self._monitor_index
                 or not zone.enabled
                 or not overlay._display_enabled
-                or not overlay._lines
+                or not overlay._cards
             ):
                 continue
-            region = zone.region
-            target = QRect(
-                round((region.display_x - screen_geometry.left()) * x_scale),
-                round((region.display_y - screen_geometry.top()) * y_scale),
-                max(1, round(region.display_width * x_scale)),
-                max(1, round(region.display_height * y_scale)),
-            )
             painter.drawPixmap(target, overlay.grab())
 
     def closeEvent(self, event: object) -> None:
@@ -1885,7 +1957,7 @@ class MainWindow(QMainWindow):
                 zone.region.monitor_index != monitor_index
                 or not zone.enabled
                 or not overlay._display_enabled
-                or not overlay._lines
+                or not overlay._cards
             ):
                 continue
             painter.drawPixmap(overlay.geometry().topLeft() - origin, overlay.grab())
