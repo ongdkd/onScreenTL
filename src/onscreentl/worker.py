@@ -4,55 +4,42 @@ import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
-from statistics import median
 
-import numpy as np
 from PySide6.QtCore import QThread, Signal
 
 from .capture import ScreenCapture, frame_difference
 from .config import AppConfig
 from .game_detection import detect_foreground_game_profile
 from .glossaries import GLOSSARY_PROFILES
-from .models import CaptureRegion, OcrLine, OverlayLine, TranslationZone
+from .models import OcrLine, OverlayLine, TranslationZone
 from .ocr import PaddleOcrEngine
+from .pipeline.filters import (
+    complete_owned_lines,
+    without_blue_name_lines,
+    without_dialogue_hud_lines,
+)
+from .pipeline.frames import LatestFrameBuffer, PendingFrame
+from .pipeline.grouping import (
+    _group_box,
+    _group_source,
+    _normalize_text,
+    _translation_group_role,
+    _translation_groups,
+    group_ocr_lines,
+)
+from .pipeline.keys import (
+    frame_needs_ocr,
+    ocr_layout_key,
+    ocr_layout_matches,
+    ocr_text_key,
+)
+from .pipeline.scheduling import (
+    translation_parallelism,
+    zone_safety_refresh_seconds,
+    zone_scan_interval_seconds,
+    zone_work_priority,
+)
 from .translation import TranslationError, Translator
-
-
-@dataclass(slots=True)
-class PendingFrame:
-    zone_index: int
-    sequence: int
-    captured_at: float
-    frame: object
-    priority: int = 1
-
-
-class LatestFrameBuffer:
-    """Keep the newest frame per zone, with dialogue work ahead of UI work."""
-
-    def __init__(self) -> None:
-        self._frames: dict[int, PendingFrame] = {}
-
-    def put(self, pending: PendingFrame) -> None:
-        self._frames[pending.zone_index] = pending
-
-    def pop_oldest(self) -> PendingFrame | None:
-        if not self._frames:
-            return None
-        zone_index = min(
-            self._frames,
-            key=lambda index: (
-                self._frames[index].priority,
-                self._frames[index].captured_at,
-            ),
-        )
-        return self._frames.pop(zone_index)
-
-    def discard(self, zone_index: int) -> None:
-        self._frames.pop(zone_index, None)
-
-    def __len__(self) -> int:
-        return len(self._frames)
 
 
 @dataclass(slots=True)
@@ -61,414 +48,6 @@ class _TranslationPayload:
     source: str
     english: str
     by_text: dict[str, str]
-
-
-def zone_work_priority(zone: TranslationZone) -> int:
-    """Process dialogue-like areas before lower-urgency menu/UI areas."""
-
-    return 1 if zone.mode == "ui" else 0
-
-
-def translation_parallelism(provider: str) -> int:
-    """Keep Google serialized while allowing limited DeepL concurrency."""
-
-    return 2 if provider == "deepl" else 1
-
-
-def zone_scan_interval_seconds(config: AppConfig, zone: TranslationZone) -> float:
-    interval_ms = (
-        config.ui_scan_interval_ms if zone.mode == "ui" else config.scan_interval_ms
-    )
-    return max(0.05, interval_ms / 1000)
-
-
-def zone_safety_refresh_seconds(config: AppConfig, zone: TranslationZone) -> float:
-    """Bound how long an existing overlay can go without OCR confirmation."""
-
-    return min(6.0, max(1.25, zone_scan_interval_seconds(config, zone) * 4))
-
-
-def frame_needs_ocr(
-    difference: float,
-    threshold: float,
-    now: float,
-    last_ocr_at: float,
-    safety_refresh: float,
-) -> bool:
-    return difference >= threshold or now - last_ocr_at >= safety_refresh
-
-
-def ocr_text_key(
-    zone: TranslationZone,
-    lines: list[OcrLine],
-    grouping_distance: int = 50,
-) -> tuple[str, ...]:
-    texts = tuple(_normalize_text(line.text) for line in lines if line.text.strip())
-    if zone.mode in {"auto", "paragraph"}:
-        return tuple(
-            _normalize_text("\n".join(line.text for line in group))
-            for group in group_ocr_lines(lines, zone.mode, grouping_distance)
-        )
-    if zone.mode == "ui":
-        return texts
-    return ("\n".join(texts),) if texts else ()
-
-
-def ocr_layout_key(lines: list[OcrLine]) -> tuple[tuple[str, tuple[int, ...]], ...]:
-    return tuple(
-        (
-            _normalize_text(line.text),
-            tuple(line.box),
-        )
-        for line in lines
-        if line.text.strip()
-    )
-
-
-def ocr_layout_matches(
-    previous: tuple[tuple[str, tuple[int, ...]], ...] | None,
-    current: tuple[tuple[str, tuple[int, ...]], ...],
-    tolerance: int = 3,
-) -> bool:
-    """Treat the small bounding-box jitter produced by OCR as unchanged."""
-
-    if previous is None or len(previous) != len(current):
-        return False
-    return all(
-        old_text == new_text
-        and len(old_box) == len(new_box)
-        and all(abs(old - new) <= tolerance for old, new in zip(old_box, new_box))
-        for (old_text, old_box), (new_text, new_box) in zip(previous, current)
-    )
-
-
-
-def without_blue_name_lines(
-    frame: object,
-    lines: list[OcrLine],
-) -> list[OcrLine]:
-    """Remove blue/cyan names and a compact player title directly below."""
-
-    if not isinstance(frame, np.ndarray) or frame.ndim < 3:
-        return lines
-    frame_height, frame_width = frame.shape[:2]
-    blue_names: list[OcrLine] = []
-    candidates: list[OcrLine] = []
-    for line in lines:
-        left, top, right, bottom = line.box
-        left = max(0, min(frame_width, left))
-        right = max(0, min(frame_width, right))
-        top = max(0, min(frame_height, top))
-        bottom = max(0, min(frame_height, bottom))
-        if right <= left or bottom <= top:
-            candidates.append(line)
-            continue
-        pixels = frame[top:bottom, left:right, :3].astype(np.int16, copy=False)
-        blue, green, red = (pixels[:, :, channel] for channel in range(3))
-        highest = pixels.max(axis=2)
-        lowest = pixels.min(axis=2)
-        chromatic = (highest >= 105) & ((highest - lowest) >= 22)
-        blueish = (
-            (blue >= 120)
-            & ((blue - red) >= 28)
-            & ((green - red) >= 8)
-            & (blue >= green - 20)
-        )
-        blue_pixels = int(np.count_nonzero(blueish))
-        minimum_pixels = max(8, round(blueish.size * 0.025))
-        blue_share = blue_pixels / max(1, int(np.count_nonzero(chromatic)))
-        if blue_pixels >= minimum_pixels and blue_share >= 0.55:
-            blue_names.append(line)
-        else:
-            candidates.append(line)
-
-    if not blue_names:
-        return candidates
-    return [
-        line
-        for line in candidates
-        if not any(_is_nearby_player_title(line, name) for name in blue_names)
-    ]
-
-
-def without_dialogue_hud_lines(lines: list[OcrLine]) -> list[OcrLine]:
-    """Remove compact LOTM HUD readouts that are not spoken dialogue."""
-
-    filtered: list[OcrLine] = []
-    for line in lines:
-        compact = "".join(line.text.split())
-        number = compact[:-1].replace(".", "", 1).replace(",", "", 1)
-        measurement = (
-            len(compact) > 1
-            and compact[-1:] in {"米", "m", "M"}
-            and number.isdigit()
-        )
-        if measurement or compact in {"灵视", "靈視"}:
-            continue
-        filtered.append(line)
-    return filtered
-
-
-def _is_nearby_player_title(line: OcrLine, name: OcrLine) -> bool:
-    """Return whether a short, smaller line looks like a title below a name."""
-
-    name_left, name_top, name_right, name_bottom = name.box
-    left, top, right, bottom = line.box
-    name_width = max(1, name_right - name_left)
-    name_height = max(1, name_bottom - name_top)
-    width = max(1, right - left)
-    height = max(1, bottom - top)
-    vertical_gap = top - name_bottom
-    overlap = max(0, min(right, name_right) - max(left, name_left))
-    centers_close = abs((left + right) - (name_left + name_right)) <= max(
-        name_width, width
-    )
-    compact_text = len("".join(line.text.split())) <= 16
-    return (
-        -round(name_height * 0.2) <= vertical_gap <= max(6, round(name_height * 0.75))
-        and (overlap > 0 or centers_close)
-        and height <= name_height * 1.1
-        and width <= name_width * 1.35
-        and compact_text
-    )
-
-
-def complete_owned_lines(
-    zones: list[TranslationZone],
-    zone_index: int,
-    lines: list[OcrLine],
-    frame_width: int,
-    frame_height: int,
-    enabled: list[bool] | None = None,
-) -> list[OcrLine]:
-    """Keep complete OCR lines and give shared text to one overlap zone."""
-
-    if not (0 <= zone_index < len(zones)):
-        return []
-    current_region = zones[zone_index].region
-    active = enabled if enabled is not None else [zone.enabled for zone in zones]
-    kept: list[OcrLine] = []
-    for line in lines:
-        left, top, right, bottom = line.box
-        line_height = max(1, bottom - top)
-        margin = max(2, min(8, round(line_height * 0.12)))
-        if (
-            left < margin
-            or top < margin
-            or right > frame_width - margin
-            or bottom > frame_height - margin
-        ):
-            continue
-        global_box = (
-            current_region.capture_left + left,
-            current_region.capture_top + top,
-            current_region.capture_left + right,
-            current_region.capture_top + bottom,
-        )
-        owners = [
-            candidate_index
-            for candidate_index, candidate in enumerate(zones)
-            if candidate_index < len(active)
-            and active[candidate_index]
-            and candidate.region.monitor_index == current_region.monitor_index
-            and _region_contains_box(candidate.region, global_box, margin)
-        ]
-        if owners and min(
-            owners,
-            key=lambda index: (
-                zones[index].region.width * zones[index].region.height,
-                index,
-            ),
-        ) == zone_index:
-            kept.append(line)
-    return kept
-
-
-def _region_contains_box(
-    region: CaptureRegion,
-    box: tuple[int, int, int, int],
-    margin: int,
-) -> bool:
-    left, top, right, bottom = box
-    return (
-        left >= region.capture_left + margin
-        and top >= region.capture_top + margin
-        and right <= region.capture_right - margin
-        and bottom <= region.capture_bottom - margin
-    )
-
-
-def _normalize_text(text: str) -> str:
-    return " ".join(text.split())
-
-
-def group_ocr_lines(
-    lines: list[OcrLine],
-    mode: str,
-    grouping_distance: int = 50,
-) -> list[list[OcrLine]]:
-    """Turn OCR lines into natural translation blocks using screen geometry."""
-
-    ordered = sorted(
-        (line for line in lines if line.text.strip()),
-        key=lambda line: (line.box[1], line.box[0]),
-    )
-    if not ordered:
-        return []
-    if mode == "ui":
-        return [[line] for line in ordered]
-
-    line_height = max(1.0, float(median(line.box[3] - line.box[1] for line in ordered)))
-    sensitivity = max(0, min(100, int(grouping_distance)))
-    maximum_gap = line_height * (0.35 + sensitivity * 0.0125)
-    if mode == "dialogue":
-        maximum_gap *= 1.35
-    elif mode == "paragraph":
-        maximum_gap *= 1.15
-
-    parents = list(range(len(ordered)))
-
-    def find(index: int) -> int:
-        while parents[index] != index:
-            parents[index] = parents[parents[index]]
-            index = parents[index]
-        return index
-
-    def join(first: int, second: int) -> None:
-        first_root = find(first)
-        second_root = find(second)
-        if first_root != second_root:
-            parents[second_root] = first_root
-
-    for lower_index, lower in enumerate(ordered):
-        best_upper: tuple[float, int] | None = None
-        for upper_index in range(lower_index - 1, -1, -1):
-            upper = ordered[upper_index]
-            if lower.box[1] <= upper.box[1] + line_height * 0.45:
-                continue
-            vertical_gap = lower.box[1] - upper.box[3]
-            if vertical_gap > maximum_gap:
-                continue
-            upper_width = max(1, upper.box[2] - upper.box[0])
-            lower_width = max(1, lower.box[2] - lower.box[0])
-            overlap = max(
-                0,
-                min(upper.box[2], lower.box[2]) - max(upper.box[0], lower.box[0]),
-            )
-            overlap_ratio = overlap / min(upper_width, lower_width)
-            left_aligned = abs(upper.box[0] - lower.box[0]) <= max(18, line_height * 1.5)
-            if overlap_ratio < 0.35 and not left_aligned:
-                continue
-            both_short = len(_normalize_text(upper.text)) <= 12 and len(
-                _normalize_text(lower.text)
-            ) <= 12
-            if (
-                mode == "auto"
-                and sensitivity < 75
-                and both_short
-                and vertical_gap > line_height * 0.65
-            ):
-                continue
-            score = max(0.0, vertical_gap) + abs(upper.box[0] - lower.box[0]) * 0.08
-            if best_upper is None or score < best_upper[0]:
-                best_upper = (score, upper_index)
-        if best_upper is not None:
-            join(best_upper[1], lower_index)
-
-    grouped: dict[int, list[OcrLine]] = {}
-    for index, line in enumerate(ordered):
-        grouped.setdefault(find(index), []).append(line)
-    return sorted(
-        grouped.values(),
-        key=lambda group: (min(line.box[1] for line in group), min(line.box[0] for line in group)),
-    )
-
-
-def _group_box(lines: list[OcrLine]) -> tuple[int, int, int, int]:
-    return (
-        min(line.box[0] for line in lines),
-        min(line.box[1] for line in lines),
-        max(line.box[2] for line in lines),
-        max(line.box[3] for line in lines),
-    )
-
-
-def _group_source(lines: list[OcrLine], mode: str = "auto") -> str:
-    ordered = sorted(lines, key=lambda line: (line.box[1], line.box[0]))
-    if mode != "dialogue" or len(ordered) < 2:
-        return "\n".join(line.text.strip() for line in ordered)
-
-    source = ordered[0].text.strip()
-    for previous, current in zip(ordered, ordered[1:]):
-        previous_text = previous.text.strip()
-        current_text = current.text.strip()
-        previous_width = max(1, previous.box[2] - previous.box[0])
-        current_width = max(1, current.box[2] - current.box[0])
-        speaker_or_label = (
-            len(_normalize_text(previous_text)) <= 8
-            and previous_width <= current_width * 0.6
-        )
-        sentence_finished = previous_text.endswith((
-            "。", "！", "？", "!", "?", "…", "；"
-        ))
-        source += ("\n" if speaker_or_label or sentence_finished else "") + current_text
-    return source
-
-
-def _translation_groups(
-    groups: list[list[OcrLine]], mode: str
-) -> list[list[OcrLine]]:
-    """Keep a dialogue speaker separate while joining wrapped body lines."""
-    if mode != "dialogue":
-        return groups
-
-    translated_groups: list[list[OcrLine]] = []
-    for group in groups:
-        ordered = sorted(group, key=lambda line: (line.box[1], line.box[0]))
-        if len(ordered) < 2:
-            translated_groups.append(ordered)
-            continue
-
-        body_start = 0
-        while body_start < len(ordered) - 1:
-            candidate = ordered[body_start]
-            speaker_like = _looks_like_speaker_line(
-                candidate, ordered[body_start + 1:]
-            )
-            if not speaker_like:
-                break
-            translated_groups.append([candidate])
-            body_start += 1
-        translated_groups.append(ordered[body_start:])
-    return translated_groups
-
-
-def _translation_group_role(
-    group: list[OcrLine], following: list[list[OcrLine]], mode: str
-) -> str:
-    if mode != "dialogue" or len(group) != 1 or not following:
-        return "text"
-    following_lines = [line for remaining in following for line in remaining]
-    return "speaker" if _looks_like_speaker_line(group[0], following_lines) else "text"
-
-
-def _looks_like_speaker_line(candidate: OcrLine, following: list[OcrLine]) -> bool:
-    if not following:
-        return False
-    text = candidate.text.strip()
-    if any(character.isdigit() for character in text):
-        return False
-    next_line = min(following, key=lambda line: (line.box[1], line.box[0]))
-    height = max(1, candidate.box[3] - candidate.box[1])
-    vertical_gap = next_line.box[1] - candidate.box[3]
-    candidate_width = max(1, candidate.box[2] - candidate.box[0])
-    following_width = max(max(1, line.box[2] - line.box[0]) for line in following)
-    return (
-        not text.endswith(("。", "！", "？", "!", "?", "…", "；"))
-        and len(_normalize_text(text)) <= 16
-        and candidate_width <= following_width * 0.72
-        and -round(height * 0.25) <= vertical_gap <= max(24, round(height * 1.5))
-    )
 
 
 class TranslationWorker(QThread):
