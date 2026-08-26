@@ -9,12 +9,24 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable, Iterator
+from typing import Iterable, Iterator, Sequence
 
 from .config import app_data_dir
 from .glossaries import ACTIVE_GLOSSARY_PROFILES, builtin_glossary
+
+
+@dataclass(frozen=True, slots=True)
+class _PreparedText:
+    """One text with its glossary substitutions and cache key resolved."""
+
+    text: str
+    prepared: str
+    replacements: dict[str, str]
+    target_terms: tuple[str, ...]
+    key: str
 
 
 LANGUAGE_CODES = {
@@ -205,6 +217,8 @@ class TranslationCache:
 
 
 class Translator:
+    # DeepL accepts up to 50 text parameters in one request.
+    DEEPL_BATCH_SIZE = 50
     GOOGLE_REQUEST_INTERVAL_SECONDS = 0.5
     GOOGLE_RATE_LIMIT_BACKOFF_SECONDS = 60.0
 
@@ -280,6 +294,101 @@ class Translator:
         corrected = self.correction_for(text)
         if corrected is not None:
             return corrected
+        item = self._prepare(text)
+        cached = self._cached(item)
+        if cached is not None:
+            return cached
+
+        # A key-specific lock still deduplicates identical text. Google remains
+        # globally serialized, while DeepL can translate two distinct misses at
+        # once so menu/UI work does not hold up changing dialogue.
+        with self._cache_miss_lock(item.key):
+            cached = self._cached(item)
+            if cached is not None:
+                return cached
+
+            if self.provider == "deepl":
+                with self._deepl_request_slots:
+                    translated = self._translate_deepl(item.prepared)
+            else:
+                with self._google_request_lock:
+                    translated = self._translate_google_with_backoff(item.prepared)
+            return self._finish(translated, item)
+
+    def translate_many(self, texts: Sequence[str]) -> list[str]:
+        """Translate several texts, using one request where the provider allows.
+
+        Corrections and cache hits resolve without touching the network. Only
+        DeepL can carry several texts in a single request: the Google endpoint
+        is unofficial and its multi-text response shape is unspecified, so a
+        mis-ordered batch there would draw one line's translation over another
+        line's box. That path stays sequential.
+        """
+
+        results = [""] * len(texts)
+        pending: list[tuple[int, _PreparedText]] = []
+        for index, raw in enumerate(texts):
+            text = raw.strip()
+            if not text:
+                continue
+            corrected = self.correction_for(text)
+            if corrected is not None:
+                results[index] = corrected
+                continue
+            item = self._prepare(text)
+            cached = self._cached(item)
+            if cached is not None:
+                results[index] = cached
+                continue
+            pending.append((index, item))
+
+        if not pending:
+            return results
+
+        unique: dict[str, _PreparedText] = {}
+        for _, item in pending:
+            unique.setdefault(item.key, item)
+
+        if self.provider == "deepl" and len(unique) > 1:
+            translated_by_key = self._translate_deepl_many(list(unique.values()))
+        else:
+            translated_by_key = {
+                key: self.translate(item.text) for key, item in unique.items()
+            }
+
+        for index, item in pending:
+            results[index] = translated_by_key.get(item.key, "")
+        return results
+
+    def _translate_deepl_many(self, items: list[_PreparedText]) -> dict[str, str]:
+        """Send distinct cache misses to DeepL together, preserving order."""
+
+        translated_by_key: dict[str, str] = {}
+        # Take the key locks in a stable order so two batches sharing a text
+        # cannot deadlock against each other.
+        with ExitStack() as stack:
+            outstanding: list[_PreparedText] = []
+            for item in sorted(items, key=lambda entry: entry.key):
+                stack.enter_context(self._cache_miss_lock(item.key))
+                cached = self._cached(item)
+                if cached is not None:
+                    translated_by_key[item.key] = cached
+                else:
+                    outstanding.append(item)
+
+            for start in range(0, len(outstanding), self.DEEPL_BATCH_SIZE):
+                chunk = outstanding[start : start + self.DEEPL_BATCH_SIZE]
+                with self._deepl_request_slots:
+                    translations = self._translate_deepl_batch(
+                        [item.prepared for item in chunk]
+                    )
+                for item, translated in zip(chunk, translations):
+                    translated_by_key[item.key] = self._finish(translated, item)
+        return translated_by_key
+
+    def _prepare(self, text: str) -> _PreparedText:
+        """Resolve glossary substitutions and the cache key for one text."""
+
         glossary = self.cache.glossary_entries(
             self.source_language,
             self.target_language,
@@ -292,7 +401,6 @@ class Translator:
             text,
             relevant_glossary,
         )
-        target_terms = tuple(replacements.values())
         if relevant_glossary:
             glossary_key = json.dumps(
                 relevant_glossary,
@@ -310,35 +418,29 @@ class Translator:
                 f"{self.provider}\0{self.source_language}\0"
                 f"{self.target_language}\0{text}"
             )
-        key = hashlib.sha256(cache_material.encode("utf-8")).hexdigest()
-        cached = self.cache.get(key)
-        if cached is not None:
-            return _normalize_translated_text(
-                cached, self.target_language, target_terms
-            )
+        return _PreparedText(
+            text,
+            prepared_text,
+            replacements,
+            tuple(replacements.values()),
+            hashlib.sha256(cache_material.encode("utf-8")).hexdigest(),
+        )
 
-        # A key-specific lock still deduplicates identical text. Google remains
-        # globally serialized, while DeepL can translate two distinct misses at
-        # once so menu/UI work does not hold up changing dialogue.
-        with self._cache_miss_lock(key):
-            cached = self.cache.get(key)
-            if cached is not None:
-                return _normalize_translated_text(
-                    cached, self.target_language, target_terms
-                )
+    def _cached(self, item: _PreparedText) -> str | None:
+        cached = self.cache.get(item.key)
+        if cached is None:
+            return None
+        return _normalize_translated_text(
+            cached, self.target_language, item.target_terms
+        )
 
-            if self.provider == "deepl":
-                with self._deepl_request_slots:
-                    translated = self._translate_deepl(prepared_text)
-            else:
-                with self._google_request_lock:
-                    translated = self._translate_google_with_backoff(prepared_text)
-            translated = _restore_glossary_placeholders(translated, replacements)
-            translated = _normalize_translated_text(
-                translated, self.target_language, target_terms
-            )
-            self.cache.put(key, translated)
-            return translated
+    def _finish(self, translated: str, item: _PreparedText) -> str:
+        translated = _restore_glossary_placeholders(translated, item.replacements)
+        translated = _normalize_translated_text(
+            translated, self.target_language, item.target_terms
+        )
+        self.cache.put(item.key, translated)
+        return translated
 
     def _translate_google_with_backoff(self, text: str) -> str:
         now = time.monotonic()
@@ -415,6 +517,42 @@ class Translator:
             return str(payload["translations"][0]["text"])
         except (KeyError, IndexError, TypeError) as exc:
             raise TranslationError("DeepL returned an unexpected response.") from exc
+
+    def _translate_deepl_batch(self, texts: list[str]) -> list[str]:
+        """Translate several texts in one DeepL request, preserving order."""
+
+        if not self.deepl_api_key:
+            raise TranslationError("Enter a DeepL API key in Settings.")
+        source_code = LANGUAGE_CODES[self.source_language][1]
+        target_code = TARGET_LANGUAGE_CODES[self.target_language][1]
+        body = urllib.parse.urlencode(
+            [("text", text) for text in texts]
+            + [("source_lang", source_code), ("target_lang", target_code)]
+        ).encode("utf-8")
+        request = urllib.request.Request(
+            "https://api-free.deepl.com/v2/translate",
+            data=body,
+            headers={
+                "Authorization": f"DeepL-Auth-Key {self.deepl_api_key}",
+                "Content-Type": "application/x-www-form-urlencoded",
+                "User-Agent": "OnScreenTL/0.1",
+            },
+        )
+        payload = _request_json(request)
+        try:
+            translated = [
+                str(entry["text"]) for entry in payload["translations"]
+            ]
+        except (KeyError, IndexError, TypeError) as exc:
+            raise TranslationError("DeepL returned an unexpected response.") from exc
+        if len(translated) != len(texts):
+            # Never guess at the pairing. A shifted batch would draw one
+            # line's translation over a different line's box.
+            raise TranslationError(
+                f"DeepL returned {len(translated)} translations for "
+                f"{len(texts)} texts."
+            )
+        return translated
 
     def close(self) -> None:
         self.cache.close()

@@ -1114,3 +1114,155 @@ def test_game_profile_detection_recognizes_lotm_title_and_process() -> None:
     assert profile_for_window_identity("诡秘之主", "game.exe") == "lotm"
     assert profile_for_window_identity("Untitled", "LOTM.exe") == "lotm"
     assert profile_for_window_identity("Another game", "game.exe") == "general"
+
+
+def test_deepl_batches_distinct_texts_into_one_request(tmp_path: Path, monkeypatch) -> None:
+    requests: list[dict[str, list[str]]] = []
+
+    def fake_request(request: object) -> object:
+        body = urllib.parse.parse_qs(request.data.decode("utf-8"))
+        requests.append(body)
+        return {
+            "translations": [{"text": f"en:{text}"} for text in body["text"]]
+        }
+
+    monkeypatch.setattr(translation_module, "_request_json", fake_request)
+    translator = Translator(
+        "deepl",
+        "ch",
+        deepl_api_key="test-key",
+        cache=TranslationCache(tmp_path / "batch.sqlite3"),
+    )
+
+    assert translator.translate_many(["甲", "乙", "丙"]) == ["en:甲", "en:乙", "en:丙"]
+    assert len(requests) == 1, "three groups must cost one request, not three"
+    assert requests[0]["text"] == ["甲", "乙", "丙"]
+    translator.close()
+
+
+def test_translate_many_preserves_order_and_reuses_the_cache(
+    tmp_path: Path, monkeypatch
+) -> None:
+    sent: list[list[str]] = []
+
+    def fake_request(request: object) -> object:
+        body = urllib.parse.parse_qs(request.data.decode("utf-8"))
+        sent.append(body["text"])
+        return {"translations": [{"text": f"en:{text}"} for text in body["text"]]}
+
+    monkeypatch.setattr(translation_module, "_request_json", fake_request)
+    translator = Translator(
+        "deepl",
+        "ch",
+        deepl_api_key="test-key",
+        cache=TranslationCache(tmp_path / "batch-cache.sqlite3"),
+    )
+
+    assert translator.translate_many(["甲", "乙"]) == ["en:甲", "en:乙"]
+    # 甲 is cached now, so only 丙 may leave the machine, and the returned
+    # order must still line up with the texts that were asked for.
+    assert translator.translate_many(["丙", "甲"]) == ["en:丙", "en:甲"]
+    assert sent == [["甲", "乙"], ["丙"]]
+    translator.close()
+
+
+def test_translate_many_sends_repeated_text_once(tmp_path: Path, monkeypatch) -> None:
+    sent: list[list[str]] = []
+
+    def fake_request(request: object) -> object:
+        body = urllib.parse.parse_qs(request.data.decode("utf-8"))
+        sent.append(body["text"])
+        return {"translations": [{"text": f"en:{text}"} for text in body["text"]]}
+
+    monkeypatch.setattr(translation_module, "_request_json", fake_request)
+    translator = Translator(
+        "deepl",
+        "ch",
+        deepl_api_key="test-key",
+        cache=TranslationCache(tmp_path / "batch-dupe.sqlite3"),
+    )
+
+    # The same label appearing in two menu blocks is one unit of work.
+    assert translator.translate_many(["甲", "乙", "甲"]) == ["en:甲", "en:乙", "en:甲"]
+    assert sent == [["甲", "乙"]]
+    translator.close()
+
+
+def test_translate_many_keeps_blank_entries_aligned(tmp_path: Path, monkeypatch) -> None:
+    def fake_request(request: object) -> object:
+        body = urllib.parse.parse_qs(request.data.decode("utf-8"))
+        return {"translations": [{"text": f"en:{text}"} for text in body["text"]]}
+
+    monkeypatch.setattr(translation_module, "_request_json", fake_request)
+    translator = Translator(
+        "deepl",
+        "ch",
+        deepl_api_key="test-key",
+        cache=TranslationCache(tmp_path / "batch-blank.sqlite3"),
+    )
+
+    assert translator.translate_many(["甲", "   ", "乙"]) == ["en:甲", "", "en:乙"]
+    translator.close()
+
+
+def test_google_translate_many_stays_sequential(tmp_path: Path) -> None:
+    translator = Translator(
+        "google",
+        "ch",
+        cache=TranslationCache(tmp_path / "batch-google.sqlite3"),
+    )
+    calls: list[str] = []
+
+    def fake_google(text: str) -> str:
+        calls.append(text)
+        return f"en:{text}"
+
+    translator._translate_google = fake_google
+    # The unofficial endpoint has no specified multi-text response shape, so
+    # each text is still sent on its own rather than risking a shifted batch.
+    assert translator.translate_many(["甲", "乙"]) == ["en:甲", "en:乙"]
+    assert calls == ["甲", "乙"]
+    translator.close()
+
+
+def test_deepl_batch_refuses_a_mismatched_reply(tmp_path: Path, monkeypatch) -> None:
+    def fake_request(_request: object) -> object:
+        # Two texts went out, one came back: the pairing is unknowable.
+        return {"translations": [{"text": "en:甲"}]}
+
+    monkeypatch.setattr(translation_module, "_request_json", fake_request)
+    translator = Translator(
+        "deepl",
+        "ch",
+        deepl_api_key="test-key",
+        cache=TranslationCache(tmp_path / "batch-mismatch.sqlite3"),
+    )
+
+    try:
+        translator.translate_many(["甲", "乙"])
+    except translation_module.TranslationError as error:
+        assert "1 translations for 2 texts" in str(error)
+    else:
+        raise AssertionError("a short DeepL reply must not be paired up silently")
+    translator.close()
+
+
+def test_translate_many_applies_saved_corrections_without_a_request(
+    tmp_path: Path, monkeypatch
+) -> None:
+    def fake_request(request: object) -> object:
+        body = urllib.parse.parse_qs(request.data.decode("utf-8"))
+        return {"translations": [{"text": f"en:{text}"} for text in body["text"]]}
+
+    monkeypatch.setattr(translation_module, "_request_json", fake_request)
+    cache = TranslationCache(tmp_path / "batch-correction.sqlite3")
+    translator = Translator(
+        "deepl",
+        "ch",
+        deepl_api_key="test-key",
+        cache=cache,
+    )
+    cache.put_correction("deepl", "ch", "en", "甲", "my own wording", "general")
+
+    assert translator.translate_many(["甲", "乙"]) == ["my own wording", "en:乙"]
+    translator.close()

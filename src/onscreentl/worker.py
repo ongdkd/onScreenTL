@@ -499,9 +499,13 @@ class TranslationWorker(QThread):
                 combined_correction,
                 {_normalize_text(combined_source): combined_correction},
             )
-        translations = {
-            source: translator.translate(source) for source in group_sources
-        }
+        translate_many = getattr(translator, "translate_many", None)
+        if callable(translate_many):
+            translations = dict(zip(group_sources, translate_many(group_sources)))
+        else:
+            translations = {
+                source: translator.translate(source) for source in group_sources
+            }
         overlay: list[OverlayLine] = []
         english_lines: list[str] = []
         by_text: dict[str, str] = {}
