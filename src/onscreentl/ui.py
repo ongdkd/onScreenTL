@@ -80,6 +80,7 @@ TARGET_LANGUAGES = (
 MODE_CHOICES = (
     ("Auto", "auto"),
     ("Dialogue", "dialogue"),
+    ("Quest list", "quest"),
     ("Menu / UI", "ui"),
     ("Paragraph / Chat", "paragraph"),
 )
@@ -112,6 +113,8 @@ class AreaDetectionWorker(QThread):
 
     def run(self) -> None:
         capture: ScreenCapture | None = None
+        ocr: PaddleOcrEngine | None = None
+        lines = None
         try:
             self.status.emit("Capturing the game screen once...")
             capture = ScreenCapture(self.region.monitor_index)
@@ -131,10 +134,22 @@ class AreaDetectionWorker(QThread):
                         self.roboflow_model,
                         timeout_seconds=12.0,
                     )
+                    detections = detector.detect(frame)
+                    if detections:
+                        self.status.emit(
+                            "Checking learned areas against detected screen text..."
+                        )
+                        ocr = PaddleOcrEngine(
+                            self.language,
+                            self.min_confidence,
+                            self.ocr_profile,
+                        )
+                        lines = ocr.recognize(frame)
                     learned = ui_detections_to_suggestions(
-                        detector.detect(frame),
+                        detections,
                         frame.shape[1],
                         frame.shape[0],
+                        ocr_lines=lines,
                     )
                     if learned:
                         self.detected.emit(
@@ -154,12 +169,14 @@ class AreaDetectionWorker(QThread):
                         f"Learned detector unavailable ({error}); trying local OCR..."
                     )
             self.status.emit("Loading OCR and detecting translation areas...")
-            ocr = PaddleOcrEngine(
-                self.language,
-                self.min_confidence,
-                self.ocr_profile,
-            )
-            lines = ocr.recognize(frame)
+            if ocr is None:
+                ocr = PaddleOcrEngine(
+                    self.language,
+                    self.min_confidence,
+                    self.ocr_profile,
+                )
+            if lines is None:
+                lines = ocr.recognize(frame)
             if self.isInterruptionRequested():
                 return
             suggestions = propose_translation_areas(
@@ -179,6 +196,154 @@ class AreaDetectionWorker(QThread):
         finally:
             if capture is not None:
                 capture.close()
+
+
+class AutomaticAreaDetectionWorker(QThread):
+    """Periodically refresh temporary Roboflow areas while translation runs."""
+
+    status = Signal(str)
+    detected = Signal(object)
+
+    def __init__(
+        self,
+        region: CaptureRegion,
+        language: str,
+        min_confidence: float,
+        ocr_profile: str,
+        roboflow_api_key: str,
+        roboflow_model: str,
+        interval_seconds: int,
+    ) -> None:
+        super().__init__()
+        self.region = region
+        self.language = language
+        self.min_confidence = min_confidence
+        self.ocr_profile = ocr_profile
+        self.roboflow_api_key = roboflow_api_key.strip()
+        self.roboflow_model = roboflow_model.strip() or DEFAULT_UI_MODEL
+        self.interval_seconds = max(10, min(300, int(interval_seconds)))
+
+    def run(self) -> None:
+        capture: ScreenCapture | None = None
+        ocr: PaddleOcrEngine | None = None
+        try:
+            detector = RoboflowUiDetector(
+                self.roboflow_api_key,
+                self.roboflow_model,
+                timeout_seconds=12.0,
+            )
+            capture = ScreenCapture(self.region.monitor_index)
+            while not self.isInterruptionRequested():
+                frame = capture.grab(self.region.capture_tuple)
+                if frame is None or frame.size == 0:
+                    self.status.emit("Automatic UI scan could not capture the game.")
+                else:
+                    try:
+                        detections = detector.detect(frame)
+                        lines = None
+                        if detections:
+                            if ocr is None:
+                                ocr = PaddleOcrEngine(
+                                    self.language,
+                                    self.min_confidence,
+                                    self.ocr_profile,
+                                )
+                            lines = ocr.recognize(frame)
+                        suggestions = ui_detections_to_suggestions(
+                            detections,
+                            frame.shape[1],
+                            frame.shape[0],
+                            ocr_lines=lines,
+                        )
+                        zones = suggestions_to_zones(
+                            suggestions,
+                            self.region,
+                            frame.shape[1],
+                            frame.shape[0],
+                        )
+                        automatic = [
+                            replace(
+                                zone,
+                                name=zone.name.replace("Detected", "Auto", 1),
+                                fixed=False,
+                            )
+                            for zone in zones
+                        ]
+                        self.detected.emit(automatic)
+                        self.status.emit(
+                            f"Automatic UI scan found {len(automatic)} area(s)."
+                        )
+                    except Exception as error:
+                        self.status.emit(f"Automatic UI scan unavailable: {error}")
+                self._wait_for_next_scan()
+        except Exception as error:
+            self.status.emit(f"Automatic UI scan unavailable: {error}")
+        finally:
+            if capture is not None:
+                capture.close()
+
+    def stop(self) -> None:
+        self.requestInterruption()
+
+    def _wait_for_next_scan(self) -> None:
+        deadline = time.monotonic() + self.interval_seconds
+        while not self.isInterruptionRequested():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            self.msleep(max(1, min(200, round(remaining * 1000))))
+
+
+def _merge_fixed_and_automatic_zones(
+    current: list[TranslationZone], detected: list[TranslationZone]
+) -> list[TranslationZone]:
+    """Keep preset areas and replace only the last learned observations."""
+
+    fixed = [zone for zone in current if zone.fixed]
+    automatic: list[TranslationZone] = []
+    for zone in detected:
+        candidate = replace(zone, fixed=False)
+        if any(_zones_substantially_overlap(candidate, saved) for saved in fixed):
+            continue
+        automatic.append(candidate)
+    return [*fixed, *automatic]
+
+
+def _zones_substantially_overlap(
+    first: TranslationZone, second: TranslationZone
+) -> bool:
+    if first.region.monitor_index != second.region.monitor_index:
+        return False
+    # A fixed whole-window Auto area is deliberately broad; learned UI boxes
+    # are meant to refine it, not be rejected merely because they sit inside.
+    if second.mode == "auto":
+        return False
+    first_box = first.region.capture_tuple
+    second_box = second.region.capture_tuple
+    intersection = max(
+        0, min(first_box[2], second_box[2]) - max(first_box[0], second_box[0])
+    ) * max(
+        0, min(first_box[3], second_box[3]) - max(first_box[1], second_box[1])
+    )
+    if intersection <= 0:
+        return False
+    first_area = max(1, first.region.width * first.region.height)
+    second_area = max(1, second.region.width * second.region.height)
+    return intersection / min(first_area, second_area) >= 0.65
+
+
+def _zone_signatures(zones: list[TranslationZone]) -> tuple[object, ...]:
+    return tuple(
+        (
+            zone.region.capture_tuple,
+            zone.region.monitor_index,
+            zone.mode,
+            zone.name,
+            zone.enabled,
+            zone.fixed,
+        )
+        for zone in zones
+    )
 
 
 class TrainingCaptureWorker(QThread):
@@ -688,18 +853,17 @@ def _clamp(rect: QRect, bounds: QRect) -> QRect:
 
 
 class TranslationOverlay(QWidget):
-    """Draws one zone's translations anywhere on the monitor holding it.
+    """Draws one zone's translations close to the area that produced them.
 
-    The widget covers the whole screen rather than the zone it belongs to.
-    English and Thai run reliably longer than the Chinese or Japanese they
-    replace, and while a card was confined to its zone the only way to make a
-    sentence fit was to shrink it - which is why a small quest panel ended up
-    a pile of unreadable boxes. Cards are still anchored to the text they
-    translate; they can simply spill past the zone edge to find room.
+    English and Thai often need more room than Chinese or Japanese, so the
+    overlay permits a small amount of overflow. Keeping that overflow bounded
+    prevents a correct OCR result from looking detached from its source.
     """
 
     FADE_SECONDS = 0.10
     HOLD_SECONDS = 0.25
+    OVERFLOW_MARGIN = 96
+    PARAGRAPH_OVERFLOW_MARGIN = 150
 
     def __init__(self) -> None:
         super().__init__()
@@ -738,28 +902,63 @@ class TranslationOverlay(QWidget):
         self._zone = zone
         self.set_background_opacity(background_opacity)
         self.set_capture_visible(capture_visible)
-        geometry = self._screen_geometry(zone)
+        geometry = self._overlay_geometry(zone)
         self._origin = geometry.topLeft()
         self.setGeometry(geometry)
         self._tracker.clear()
         self._cards = []
         self.update()
 
-    @staticmethod
-    def _screen_geometry(zone: TranslationZone) -> QRect:
+    @classmethod
+    def _overlay_geometry(cls, zone: TranslationZone) -> QRect:
+        region = zone.region
+        margin = cls._overflow_margin(zone)
+        selected = QRect(
+            region.display_x,
+            region.display_y,
+            region.display_width,
+            region.display_height,
+        )
         screens = list(QGuiApplication.screens())
-        index = zone.region.monitor_index
+        index = region.monitor_index
         screen = screens[index] if 0 <= index < len(screens) else None
         if screen is None:
             screen = QGuiApplication.primaryScreen()
         if screen is None:
-            return QRect(
-                zone.region.display_x,
-                zone.region.display_y,
-                zone.region.display_width,
-                zone.region.display_height,
+            return selected.adjusted(
+                -margin,
+                -margin,
+                margin,
+                margin,
             )
-        return screen.geometry()
+        expanded = selected.adjusted(
+            -margin,
+            -margin,
+            margin,
+            margin,
+        )
+        screen_geometry = screen.geometry()
+        width = min(expanded.width(), screen_geometry.width())
+        height = min(expanded.height(), screen_geometry.height())
+        if width <= 0 or height <= 0:
+            return screen_geometry
+        left = max(
+            screen_geometry.left(),
+            min(expanded.left(), screen_geometry.right() - width + 1),
+        )
+        top = max(
+            screen_geometry.top(),
+            min(expanded.top(), screen_geometry.bottom() - height + 1),
+        )
+        return QRect(left, top, width, height)
+
+    @classmethod
+    def _overflow_margin(cls, zone: TranslationZone) -> int:
+        return (
+            cls.PARAGRAPH_OVERFLOW_MARGIN
+            if zone.mode in {"paragraph", "quest"}
+            else cls.OVERFLOW_MARGIN
+        )
 
     def set_background_opacity(self, opacity: int) -> None:
         opacity = max(0, min(80, int(opacity)))
@@ -1149,8 +1348,6 @@ class ObsTranslationOutput(QWidget):
             return
         x_scale = self.width() / screen_geometry.width()
         y_scale = self.height() / screen_geometry.height()
-        del x_scale, y_scale
-        target = QRect(0, 0, self.width(), self.height())
         for zone, overlay in zip(self._zones, self._overlays):
             if (
                 zone.region.monitor_index != self._monitor_index
@@ -1159,6 +1356,13 @@ class ObsTranslationOutput(QWidget):
                 or not overlay._cards
             ):
                 continue
+            overlay_geometry = overlay.geometry()
+            target = QRect(
+                round((overlay_geometry.left() - screen_geometry.left()) * x_scale),
+                round((overlay_geometry.top() - screen_geometry.top()) * y_scale),
+                max(1, round(overlay_geometry.width() * x_scale)),
+                max(1, round(overlay_geometry.height() * y_scale)),
+            )
             painter.drawPixmap(target, overlay.grab())
 
     def closeEvent(self, event: object) -> None:
@@ -1210,6 +1414,22 @@ class SettingsDialog(QDialog):
         )
         self.roboflow_model_edit = QLineEdit()
         self.roboflow_model_edit.setPlaceholderText(DEFAULT_UI_MODEL)
+        self.automatic_ui_detection_checkbox = QCheckBox(
+            "Refresh temporary UI areas while translating"
+        )
+        self.automatic_ui_detection_checkbox.setChecked(
+            config.automatic_ui_detection_enabled
+        )
+        self.automatic_ui_detection_checkbox.setToolTip(
+            "Periodically send the selected game screen to Roboflow. Fixed areas "
+            "such as dialogue remain unchanged. This uses Roboflow inference credits."
+        )
+        self.automatic_ui_detection_interval_spin = QSpinBox()
+        self.automatic_ui_detection_interval_spin.setRange(10, 300)
+        self.automatic_ui_detection_interval_spin.setSuffix(" sec")
+        self.automatic_ui_detection_interval_spin.setValue(
+            config.automatic_ui_detection_interval_seconds
+        )
         self.interval_spin = QSpinBox()
         self.interval_spin.setRange(150, 5000)
         self.interval_spin.setSingleStep(50)
@@ -1245,6 +1465,14 @@ class SettingsDialog(QDialog):
         self.ignore_blue_names_checkbox.setToolTip(
             "Skip OCR text whose detected glyphs are predominantly blue or cyan"
         )
+        self.wait_for_text_settle_checkbox = QCheckBox(
+            "Wait for typewriter dialogue to finish"
+        )
+        self.wait_for_text_settle_checkbox.setChecked(config.wait_for_text_settle)
+        self.wait_for_text_settle_checkbox.setToolTip(
+            "Reduce partial translations in games that reveal dialogue one character "
+            "at a time. This can delay a new line by up to 1.5 seconds."
+        )
         self.capture_visible_checkbox = QCheckBox(
             "Visible in OBS Display Capture / screen sharing"
         )
@@ -1267,10 +1495,15 @@ class SettingsDialog(QDialog):
         form.addRow("DeepL key", self.api_key_edit)
         form.addRow("Roboflow key", self.roboflow_api_key_edit)
         form.addRow("Roboflow model", self.roboflow_model_edit)
+        form.addRow("Live UI detection", self.automatic_ui_detection_checkbox)
+        form.addRow(
+            "Detection refresh", self.automatic_ui_detection_interval_spin
+        )
         form.addRow("Dialogue scan", self.interval_spin)
         form.addRow("Menu / UI scan", self.ui_interval_spin)
         form.addRow("Grouping distance", grouping_widget)
         form.addRow("Name filtering", self.ignore_blue_names_checkbox)
+        form.addRow("Dialogue timing", self.wait_for_text_settle_checkbox)
         form.addRow("Screen capture", self.capture_visible_checkbox)
         layout.addWidget(card)
 
@@ -1279,9 +1512,12 @@ class SettingsDialog(QDialog):
             "during gameplay. DeepL requires an API key; "
             "Google is keyless but may be rate-limited. A saved Roboflow key enables "
             "learned Detect areas after confirmation; environment variables override "
-            "the saved key and model. Grouping distance affects "
-            "Auto and Paragraph / Chat modes. Blue-name filtering is useful for "
-            "games that render other players or characters in blue. Capture-visible "
+            "the saved key and model. Live UI detection is opt-in because it sends "
+            "a game screenshot and uses Roboflow credits on every refresh. Fixed areas "
+            "are never replaced. Grouping distance affects Auto, Quest, and Paragraph "
+            "/ Chat modes. Typewriter waiting is optional and "
+            "off by default for immediate translation. Blue-name filtering is useful "
+            "for games that render other players or characters in blue. Capture-visible "
             "overlays work with OBS Display Capture but may be seen by OCR."
         )
         note.setObjectName("muted")
@@ -1312,9 +1548,18 @@ class SettingsDialog(QDialog):
         config.roboflow_model = (
             self.roboflow_model_edit.text().strip() or DEFAULT_UI_MODEL
         )
+        config.automatic_ui_detection_enabled = (
+            self.automatic_ui_detection_checkbox.isChecked()
+        )
+        config.automatic_ui_detection_interval_seconds = (
+            self.automatic_ui_detection_interval_spin.value()
+        )
         config.ui_scan_interval_ms = self.ui_interval_spin.value()
         config.grouping_distance = self.grouping_slider.value()
         config.ignore_blue_names = self.ignore_blue_names_checkbox.isChecked()
+        config.wait_for_text_settle = (
+            self.wait_for_text_settle_checkbox.isChecked()
+        )
         config.overlay_capture_visible = self.capture_visible_checkbox.isChecked()
 
     def _provider_changed(self) -> None:
@@ -1493,6 +1738,10 @@ class MainWindow(QMainWindow):
         self.config = config
         self.worker: TranslationWorker | None = None
         self.area_detection_worker: AreaDetectionWorker | None = None
+        self.automatic_area_detection_worker: (
+            AutomaticAreaDetectionWorker | None
+        ) = None
+        self._automatic_detection_restart_requested = False
         self.training_capture_worker: TrainingCaptureWorker | None = None
         self._training_capture_is_automatic = False
         self._area_detection_was_visible = False
@@ -2760,11 +3009,13 @@ class MainWindow(QMainWindow):
         self.worker.finished.connect(self._worker_finished)
         self._set_settings_enabled(False)
         self.worker.start()
+        self._start_automatic_area_detection()
 
     def stop_translation(self) -> None:
         if self.worker is None:
             return
         self._stopping = True
+        self._stop_automatic_area_detection()
         self._clear_overlays()
         if not self._restart_after_stop:
             self._hide_preset_indicators()
@@ -2845,6 +3096,7 @@ class MainWindow(QMainWindow):
         self._clear_overlays()
         self.worker = None
         self._stopping = False
+        self._remove_automatic_zones()
         self._set_settings_enabled(True)
         if self._selection_after_stop_requested:
             self._hide_preset_indicators()
@@ -2873,6 +3125,105 @@ class MainWindow(QMainWindow):
         for overlay in self.overlays:
             overlay.clear()
         self._refresh_obs_output()
+
+    def _start_automatic_area_detection(self) -> None:
+        if not self.config.automatic_ui_detection_enabled or self.worker is None:
+            return
+        if self.automatic_area_detection_worker is not None:
+            self._automatic_detection_restart_requested = True
+            return
+        api_key = os.environ.get(
+            "ROBOFLOW_API_KEY", self.config.roboflow_api_key
+        ).strip()
+        if not api_key:
+            self.status_label.setText(
+                "Live UI detection needs a Roboflow API key in Settings."
+            )
+            return
+        region = self._automatic_area_source_region()
+        if region is None:
+            self.status_label.setText(
+                "Live UI detection could not find the game display."
+            )
+            return
+        model = os.environ.get(
+            "ROBOFLOW_UI_MODEL", self.config.roboflow_model
+        ).strip() or DEFAULT_UI_MODEL
+        detector = AutomaticAreaDetectionWorker(
+            region,
+            self.config.source_language,
+            self.config.min_confidence,
+            self.config.ocr_profile,
+            api_key,
+            model,
+            self.config.automatic_ui_detection_interval_seconds,
+        )
+        self.automatic_area_detection_worker = detector
+        detector.status.connect(self.status_label.setText)
+        detector.detected.connect(self._automatic_areas_ready)
+        detector.finished.connect(self._automatic_area_detection_finished)
+        detector.start()
+
+    def _stop_automatic_area_detection(self) -> None:
+        detector = self.automatic_area_detection_worker
+        if detector is not None:
+            detector.stop()
+
+    def _automatic_area_detection_finished(self) -> None:
+        detector = self.automatic_area_detection_worker
+        self.automatic_area_detection_worker = None
+        if detector is not None:
+            detector.deleteLater()
+        restart = self._automatic_detection_restart_requested
+        self._automatic_detection_restart_requested = False
+        if (
+            restart
+            and self.worker is not None
+            and not self._stopping
+            and self.config.automatic_ui_detection_enabled
+        ):
+            QTimer.singleShot(0, self._start_automatic_area_detection)
+
+    def _automatic_area_source_region(self) -> CaptureRegion | None:
+        if self.config.auto_game_enabled:
+            target = find_game_window(
+                list_game_windows(),
+                self.config.auto_game_executable,
+                self.config.auto_game_title,
+            )
+            if target is not None:
+                left, top, right, bottom = target.client_rect
+                return capture_region_from_display_rect(
+                    QRect(left, top, right - left, bottom - top)
+                )
+        screens = list(QGuiApplication.screens())
+        fixed = next(
+            (zone for zone in self.config.zones if zone.fixed and zone.enabled),
+            None,
+        )
+        monitor_index = fixed.region.monitor_index if fixed is not None else 0
+        if not 0 <= monitor_index < len(screens):
+            return None
+        return capture_region_from_display_rect(screens[monitor_index].geometry())
+
+    def _automatic_areas_ready(self, detected: list[TranslationZone]) -> None:
+        if self.worker is None or self._stopping:
+            return
+        merged = _merge_fixed_and_automatic_zones(self.config.zones, detected)
+        if _zone_signatures(merged) == _zone_signatures(self.config.zones):
+            return
+        self.config.zones = merged
+        self._refresh_zone_list(0)
+        self._rebuild_overlays()
+        self.worker.set_zones(merged)
+
+    def _remove_automatic_zones(self) -> None:
+        fixed = [zone for zone in self.config.zones if zone.fixed]
+        if len(fixed) == len(self.config.zones):
+            return
+        self.config.zones = fixed
+        self._refresh_zone_list(0)
+        self._rebuild_overlays()
 
 
     def _save_ui_config(self) -> None:
@@ -2924,11 +3275,10 @@ class MainWindow(QMainWindow):
         for index, zone in enumerate(self.config.zones):
             region = zone.region
             enabled_item = QTableWidgetItem()
-            enabled_item.setFlags(
-                Qt.ItemFlag.ItemIsEnabled
-                | Qt.ItemFlag.ItemIsSelectable
-                | Qt.ItemFlag.ItemIsUserCheckable
-            )
+            enabled_flags = Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
+            if zone.fixed:
+                enabled_flags |= Qt.ItemFlag.ItemIsUserCheckable
+            enabled_item.setFlags(enabled_flags)
             enabled_item.setCheckState(
                 Qt.CheckState.Checked if zone.enabled else Qt.CheckState.Unchecked
             )
@@ -2939,7 +3289,13 @@ class MainWindow(QMainWindow):
             self.zone_table.setItem(index, 0, enabled_item)
 
             name_item = QTableWidgetItem(zone.name)
-            name_item.setToolTip("Double-click to rename this area")
+            name_item.setToolTip(
+                "Fixed preset area — double-click to rename"
+                if zone.fixed
+                else "Temporary Roboflow area — refreshed automatically"
+            )
+            if not zone.fixed:
+                name_item.setForeground(QBrush(QColor("#60a5fa")))
             if not zone.enabled:
                 name_item.setForeground(QBrush(QColor("#64748b")))
             self.zone_table.setItem(index, 1, name_item)
@@ -2952,7 +3308,7 @@ class MainWindow(QMainWindow):
             mode_combo.setToolTip(
                 "Auto groups text naturally; manual modes override the grouping"
             )
-            mode_combo.setEnabled(zone.enabled)
+            mode_combo.setEnabled(zone.enabled and zone.fixed)
             mode_combo.currentIndexChanged.connect(
                 lambda _choice, combo=mode_combo, row=index: self._zone_mode_changed(
                     row, str(combo.currentData() or "auto")
@@ -2965,6 +3321,9 @@ class MainWindow(QMainWindow):
             )
             size_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
             size_item.setFlags(size_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+            size_item.setToolTip(
+                "Fixed" if zone.fixed else "Automatic — not saved in the preset"
+            )
             if not zone.enabled:
                 size_item.setForeground(QBrush(QColor("#64748b")))
             self.zone_table.setItem(index, 3, size_item)
@@ -3125,6 +3484,9 @@ class MainWindow(QMainWindow):
         if self.area_detection_worker is not None:
             self.area_detection_worker.requestInterruption()
             self.area_detection_worker.wait(3000)
+        if self.automatic_area_detection_worker is not None:
+            self.automatic_area_detection_worker.stop()
+            self.automatic_area_detection_worker.wait(3000)
         if self.training_capture_worker is not None:
             self.training_capture_worker.requestInterruption()
             self.training_capture_worker.wait(3000)

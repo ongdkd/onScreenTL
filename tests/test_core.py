@@ -96,12 +96,15 @@ def test_config_round_trip(tmp_path: Path) -> None:
         ocr_profile="balanced",
         roboflow_api_key="saved-roboflow-key",
         roboflow_model="custom-lotm-detector/5",
+        automatic_ui_detection_enabled=True,
+        automatic_ui_detection_interval_seconds=45,
         scan_interval_ms=250,
         ui_scan_interval_ms=900,
         overlay_enabled=False,
         overlay_background_opacity=42,
         overlay_capture_visible=True,
         ignore_blue_names=True,
+        wait_for_text_settle=True,
         auto_game_enabled=True,
         auto_game_executable=r"C:\Games\Example\game.exe",
         auto_game_title="Example Game",
@@ -115,17 +118,60 @@ def test_config_round_trip(tmp_path: Path) -> None:
     assert loaded.ocr_profile == "balanced"
     assert loaded.roboflow_api_key == "saved-roboflow-key"
     assert loaded.roboflow_model == "custom-lotm-detector/5"
+    assert loaded.automatic_ui_detection_enabled is True
+    assert loaded.automatic_ui_detection_interval_seconds == 45
     assert loaded.scan_interval_ms == 250
     assert loaded.ui_scan_interval_ms == 900
     assert loaded.overlay_enabled is False
     assert loaded.overlay_background_opacity == 42
     assert loaded.overlay_capture_visible is True
     assert loaded.ignore_blue_names is True
+    assert loaded.wait_for_text_settle is True
     assert loaded.auto_game_enabled is True
     assert loaded.auto_game_executable == r"C:\Games\Example\game.exe"
     assert loaded.auto_game_title == "Example Game"
     assert loaded.zones == config.zones
     assert loaded.zones[0].enabled is False
+
+
+def test_temporary_detected_zones_are_not_saved_in_a_preset(tmp_path: Path) -> None:
+    path = tmp_path / "fixed-zones.json"
+    fixed = TranslationZone(
+        CaptureRegion(0, 0, 400, 120, 0, 0, 400, 120),
+        "dialogue",
+        "Fixed dialogue",
+    )
+    automatic = TranslationZone(
+        CaptureRegion(40, 40, 220, 180, 40, 40, 260, 220),
+        "quest",
+        "Auto quest list 1",
+        fixed=False,
+    )
+    config = AppConfig(zones=[fixed, automatic])
+
+    config.save(path)
+    loaded = AppConfig.load(path)
+
+    assert loaded.zones == [fixed]
+    assert loaded.area_presets[loaded.active_preset] == [fixed]
+
+
+def test_translation_worker_accepts_live_zone_replacement() -> None:
+    original = TranslationZone(
+        CaptureRegion(0, 0, 300, 100, 0, 0, 300, 100), "dialogue", "Fixed"
+    )
+    detected = TranslationZone(
+        CaptureRegion(400, 50, 220, 180, 400, 50, 620, 230),
+        "quest",
+        "Auto quest",
+        fixed=False,
+    )
+    worker = TranslationWorker(AppConfig(zones=[original]))
+
+    worker.set_zones([original, detected])
+
+    assert worker._take_zone_update() == [original, detected]
+    assert worker._enabled_zones == [True, True]
 
 
 def test_saved_game_window_prefers_executable_then_title() -> None:
@@ -173,8 +219,31 @@ def test_learned_ui_suggestions_filter_auto_text_and_overlapping_boxes() -> None
     suggestions = ui_detections_to_suggestions(detections, 1920, 1080)
 
     assert [(item.text, item.mode) for item in suggestions] == [
-        ("quest_list", "paragraph"),
+        ("quest_list", "quest"),
         ("dialogue", "dialogue"),
+    ]
+
+
+def test_learned_ui_suggestions_use_ocr_to_fix_quest_and_sparse_labels() -> None:
+    detections = [
+        UiDetection((20, 20, 280, 240), "menu_ui", 0.88),
+        UiDetection((400, 100, 900, 700), "paragraph", 0.81),
+    ]
+    lines = [
+        OcrLine((40, 40, 250, 60), "时代的浪潮 主线任务", 0.99),
+        OcrLine((40, 65, 250, 85), "请继续完成当前调查", 0.99),
+        OcrLine((40, 90, 250, 110), "提示：镜中廷根危机四伏", 0.99),
+        OcrLine((40, 115, 250, 135), "拯救廷根仍将继续", 0.99),
+        OcrLine((520, 180, 580, 202), "布莱克", 0.99),
+        OcrLine((760, 560, 820, 582), "布莱克", 0.99),
+    ]
+
+    suggestions = ui_detections_to_suggestions(
+        detections, 1920, 1080, ocr_lines=lines
+    )
+
+    assert [(item.text, item.mode) for item in suggestions] == [
+        ("quest_list", "quest"),
     ]
 
 
@@ -656,6 +725,29 @@ def test_smallest_overlapping_zone_owns_fully_covered_text() -> None:
     assert complete_owned_lines([large, small], 1, [small_line], 200, 100) == [
         small_line
     ]
+
+
+def test_fixed_dialogue_owns_text_over_a_temporary_detected_area() -> None:
+    fixed = TranslationZone(
+        CaptureRegion(100, 100, 300, 100, 100, 100, 400, 200),
+        "dialogue",
+        "Fixed dialogue",
+    )
+    automatic = TranslationZone(
+        CaptureRegion(130, 110, 180, 70, 130, 110, 310, 180),
+        "paragraph",
+        "Auto paragraph",
+        fixed=False,
+    )
+    fixed_line = OcrLine((50, 20, 160, 45), "固定对话内容", 0.99)
+    automatic_line = OcrLine((20, 10, 130, 35), "固定对话内容", 0.99)
+
+    assert complete_owned_lines(
+        [fixed, automatic], 0, [fixed_line], 300, 100
+    ) == [fixed_line]
+    assert complete_owned_lines(
+        [fixed, automatic], 1, [automatic_line], 180, 70
+    ) == []
 
 
 def test_pipeline_does_not_retranslate_unchanged_ocr_text() -> None:

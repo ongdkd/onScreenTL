@@ -7,9 +7,11 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
+from statistics import median
 from typing import Any
 
 from .area_detection import AreaSuggestion
+from .models import OcrLine
 
 DEFAULT_UI_MODEL = "lord-of-mysteries-ui-detector/4"
 _MODEL_ID = re.compile(r"^[a-zA-Z0-9_-]+/[1-9][0-9]*$")
@@ -17,7 +19,7 @@ _SUPPORTED_CLASS_MODES = {
     "dialogue": "dialogue",
     "menu_ui": "ui",
     "paragraph": "paragraph",
-    "quest_list": "paragraph",
+    "quest_list": "quest",
 }
 _CLASS_CONFIDENCE = {
     "dialogue": 0.45,
@@ -72,8 +74,15 @@ def ui_detections_to_suggestions(
     frame_width: int,
     frame_height: int,
     max_areas: int = 8,
+    ocr_lines: list[OcrLine] | None = None,
 ) -> list[AreaSuggestion]:
-    """Filter learned UI boxes and remove boxes that substantially overlap."""
+    """Filter learned UI boxes and remove boxes that substantially overlap.
+
+    When OCR results are available they act as a second opinion.  The object
+    detector is good at finding likely UI shapes but can mistake isolated NPC
+    nameplates for a paragraph, or call a dense quest list a menu.  Text
+    geometry is a much stronger signal for those two cases.
+    """
 
     accepted: list[tuple[UiDetection, str, str]] = []
     for detection in sorted(
@@ -93,6 +102,17 @@ def ui_detections_to_suggestions(
             or top >= frame_height
         ):
             continue
+        if ocr_lines is not None:
+            contained = _contained_ocr_lines(detection.box, ocr_lines)
+            if not contained:
+                continue
+            if mode == "paragraph" and _looks_like_sparse_labels(
+                detection.box, contained
+            ):
+                continue
+            if mode == "ui" and _looks_like_dense_text_panel(contained):
+                label = "quest_list"
+                mode = "quest"
         candidate = (detection, label, mode)
         if any(_boxes_duplicate(detection.box, item[0].box) for item in accepted):
             continue
@@ -111,6 +131,70 @@ def ui_detections_to_suggestions(
         )
         for detection, label, mode in accepted
     ]
+
+
+def _contained_ocr_lines(
+    box: tuple[int, int, int, int], lines: list[OcrLine]
+) -> list[OcrLine]:
+    """Return complete OCR boxes whose centre lies in a learned region."""
+
+    left, top, right, bottom = box
+    return [
+        line
+        for line in lines
+        if line.text.strip()
+        and left <= (line.box[0] + line.box[2]) / 2 <= right
+        and top <= (line.box[1] + line.box[3]) / 2 <= bottom
+    ]
+
+
+def _looks_like_sparse_labels(
+    box: tuple[int, int, int, int], lines: list[OcrLine]
+) -> bool:
+    """Detect a large false paragraph containing only isolated nameplates."""
+
+    if not lines or len(lines) > 2:
+        return False
+    if any(len("".join(line.text.split())) > 8 for line in lines):
+        return False
+    heights = [max(1, line.box[3] - line.box[1]) for line in lines]
+    text_area = sum(
+        max(1, line.box[2] - line.box[0]) * max(1, line.box[3] - line.box[1])
+        for line in lines
+    )
+    region_area = max(1, (box[2] - box[0]) * (box[3] - box[1]))
+    if len(lines) == 1:
+        return text_area / region_area < 0.08
+    ordered = sorted(lines, key=lambda line: (line.box[1], line.box[0]))
+    vertical_gap = ordered[1].box[1] - ordered[0].box[3]
+    return vertical_gap > median(heights) * 2.5 or text_area / region_area < 0.025
+
+
+def _looks_like_dense_text_panel(lines: list[OcrLine]) -> bool:
+    """Recognise quest/help prose that the detector labelled as menu UI."""
+
+    if len(lines) < 4:
+        return False
+    ordered = sorted(lines, key=lambda line: (line.box[1], line.box[0]))
+    heights = [max(1, line.box[3] - line.box[1]) for line in ordered]
+    typical_height = float(median(heights))
+    lengths = [len("".join(line.text.split())) for line in ordered]
+    if sum(length >= 10 for length in lengths) < 2 and median(lengths) < 8:
+        return False
+
+    typical_left = float(median(line.box[0] for line in ordered))
+    aligned = sum(
+        abs(line.box[0] - typical_left) <= typical_height * 1.75
+        for line in ordered
+    )
+    if aligned / len(ordered) < 0.65:
+        return False
+
+    close_gaps = sum(
+        following.box[1] - previous.box[3] <= typical_height * 1.75
+        for previous, following in zip(ordered, ordered[1:])
+    )
+    return close_gaps / max(1, len(ordered) - 1) >= 0.6
 
 
 def _normalized_label(label: str) -> str:

@@ -71,6 +71,7 @@ class TranslationZone:
     mode: str = "auto"
     name: str = "Translation area"
     enabled: bool = True
+    fixed: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -78,6 +79,7 @@ class TranslationZone:
             "mode": self.mode,
             "name": self.name,
             "enabled": self.enabled,
+            "fixed": self.fixed,
         }
 
     @classmethod
@@ -88,8 +90,16 @@ class TranslationZone:
         if region is None:
             return None
         mode = str(value.get("mode", "auto"))
-        if mode not in {"auto", "dialogue", "ui", "paragraph"}:
+        if mode not in {"auto", "dialogue", "ui", "paragraph", "quest"}:
             mode = "auto"
         enabled_value = value.get("enabled", True)
         enabled = enabled_value if isinstance(enabled_value, bool) else True
-        return cls(region, mode, str(value.get("name", "Translation area")), enabled)
+        fixed_value = value.get("fixed", True)
+        fixed = fixed_value if isinstance(fixed_value, bool) else True
+        return cls(
+            region,
+            mode,
+            str(value.get("name", "Translation area")),
+            enabled,
+            fixed,
+        )

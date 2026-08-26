@@ -138,6 +138,7 @@ def suggestions_to_zones(
     labels = {
         "dialogue": "Detected dialogue",
         "paragraph": "Detected paragraph",
+        "quest": "Detected quest list",
         "ui": "Detected UI",
         "auto": "Detected text",
     }

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from statistics import median
 
 from ..models import OcrLine
@@ -26,6 +27,8 @@ def group_ocr_lines(
         return []
     if mode == "ui":
         return [[line] for line in ordered]
+    if mode == "quest":
+        return _group_quest_lines(ordered)
 
     line_height = max(1.0, float(median(line.box[3] - line.box[1] for line in ordered)))
     sensitivity = max(0, min(100, int(grouping_distance)))
@@ -91,14 +94,15 @@ def group_ocr_lines(
     #
     # Text sharing a row tolerates a far wider gap than the space between
     # rows, because a form or a stat block sets its columns apart on purpose.
-    row_gap_limit = line_height * (1.5 + sensitivity * 0.06)
-    for index, current in enumerate(ordered):
-        for other_index in range(index + 1, len(ordered)):
-            other = ordered[other_index]
-            if not _same_row(current, other):
-                continue
-            if _horizontal_gap(current, other) <= row_gap_limit:
-                join(index, other_index)
+    if mode in {"dialogue", "paragraph"}:
+        row_gap_limit = line_height * (1.5 + sensitivity * 0.06)
+        for index, current in enumerate(ordered):
+            for other_index in range(index + 1, len(ordered)):
+                other = ordered[other_index]
+                if not _same_row(current, other):
+                    continue
+                if _horizontal_gap(current, other) <= row_gap_limit:
+                    join(index, other_index)
 
     grouped: dict[int, list[OcrLine]] = {}
     for index, line in enumerate(ordered):
@@ -154,6 +158,67 @@ def _reading_order(lines: list[OcrLine]) -> list[OcrLine]:
     return [line for row in _rows(lines) for line in row]
 
 
+_QUEST_TYPE_MARKERS = (
+    "主线",
+    "支线",
+    "任务",
+    "委托",
+    "日常",
+    "活动",
+    "main quest",
+    "side quest",
+)
+_QUEST_DETAIL_PREFIXES = (
+    "提示",
+    "目标",
+    "奖励",
+    "tip",
+    "objective",
+    "reward",
+)
+_QUEST_PART_SUFFIX = re.compile(
+    r"[（(][上中下前后终一二三四五六七八九十0-9ivx\s]+[）)]$",
+    re.IGNORECASE,
+)
+
+
+def _group_quest_lines(lines: list[OcrLine]) -> list[list[OcrLine]]:
+    """Build one OCR group per quest instead of one card per visual row."""
+
+    rows = _rows(lines)
+    if not rows:
+        return []
+    groups: list[list[OcrLine]] = []
+    previous_text = ""
+    for row in rows:
+        text = "".join(line.text.strip() for line in row)
+        if groups and _starts_new_quest(text, previous_text):
+            groups.append([])
+        if not groups:
+            groups.append([])
+        groups[-1].extend(row)
+        previous_text = text
+    return groups
+
+
+def _starts_new_quest(text: str, previous_text: str) -> bool:
+    compact = "".join(text.split())
+    lowered = compact.casefold()
+    if not compact or lowered.startswith(_QUEST_DETAIL_PREFIXES):
+        return False
+    if any(
+        lowered.startswith(marker) or lowered.endswith(marker)
+        for marker in _QUEST_TYPE_MARKERS
+    ):
+        return True
+    if _QUEST_PART_SUFFIX.search(compact):
+        return True
+    return bool(
+        previous_text.rstrip().endswith(("。", "！", "？", "!", "?", "…"))
+        and len(compact) <= 18
+    )
+
+
 def _group_box(lines: list[OcrLine]) -> tuple[int, int, int, int]:
     return (
         min(line.box[0] for line in lines),
@@ -175,8 +240,21 @@ def _group_source(lines: list[OcrLine], mode: str = "auto") -> str:
     """
 
     rows = _rows(lines)
-    if mode == "ui" or len(rows) < 1:
+    if mode in {"auto", "ui"} or len(rows) < 1:
         return "\n".join(line.text.strip() for line in _reading_order(lines))
+
+    if mode == "quest":
+        texts = [_row_text(row) for row in rows]
+        if len(texts) == 1:
+            return texts[0]
+        details = texts[1]
+        for previous, current in zip(texts[1:], texts[2:]):
+            detail_break = current.casefold().startswith(_QUEST_DETAIL_PREFIXES)
+            sentence_finished = previous.endswith(
+                ("。", "！", "？", "!", "?", "…", "；")
+            )
+            details += ("\n  " if detail_break or sentence_finished else "") + current
+        return f"{texts[0]}\n- {details}"
 
     columns = _has_column_layout(rows)
     texts = [_row_text(row, columns) for row in rows]

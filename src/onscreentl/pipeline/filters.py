@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import numpy as np
+from statistics import median
 
 from ..models import CaptureRegion, OcrLine, TranslationZone
 
@@ -73,6 +74,35 @@ def without_dialogue_hud_lines(lines: list[OcrLine]) -> list[OcrLine]:
     return filtered
 
 
+def without_sparse_paragraph_labels(
+    lines: list[OcrLine], frame_width: int, frame_height: int
+) -> list[OcrLine]:
+    """Drop isolated short nameplates from a large paragraph area.
+
+    Learned area detectors occasionally draw a broad paragraph box around a
+    character or scenery.  A couple of tiny, widely separated labels inside
+    such a box are not paragraph content and create detached one-word cards.
+    """
+
+    if not lines or len(lines) > 2:
+        return lines
+    if any(len("".join(line.text.split())) > 8 for line in lines):
+        return lines
+    frame_area = max(1, frame_width * frame_height)
+    text_area = sum(
+        max(1, line.box[2] - line.box[0]) * max(1, line.box[3] - line.box[1])
+        for line in lines
+    )
+    if len(lines) == 1:
+        return [] if text_area / frame_area < 0.08 else lines
+    ordered = sorted(lines, key=lambda line: (line.box[1], line.box[0]))
+    typical_height = median(max(1, line.box[3] - line.box[1]) for line in lines)
+    vertical_gap = ordered[1].box[1] - ordered[0].box[3]
+    if vertical_gap > typical_height * 2.5 or text_area / frame_area < 0.025:
+        return []
+    return lines
+
+
 def _is_nearby_player_title(line: OcrLine, name: OcrLine) -> bool:
     """Return whether a short, smaller line looks like a title below a name."""
 
@@ -140,6 +170,7 @@ def complete_owned_lines(
         if owners and min(
             owners,
             key=lambda index: (
+                not (zones[index].fixed and zones[index].mode != "auto"),
                 zones[index].region.width * zones[index].region.height,
                 index,
             ),

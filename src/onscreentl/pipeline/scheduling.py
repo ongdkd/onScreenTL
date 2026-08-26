@@ -9,7 +9,7 @@ from ..models import TranslationZone
 def zone_work_priority(zone: TranslationZone) -> int:
     """Process dialogue-like areas before lower-urgency menu/UI areas."""
 
-    return 1 if zone.mode == "ui" else 0
+    return 1 if zone.mode in {"ui", "quest"} else 0
 
 
 def translation_parallelism(provider: str) -> int:
@@ -20,7 +20,9 @@ def translation_parallelism(provider: str) -> int:
 
 def zone_scan_interval_seconds(config: AppConfig, zone: TranslationZone) -> float:
     interval_ms = (
-        config.ui_scan_interval_ms if zone.mode == "ui" else config.scan_interval_ms
+        config.ui_scan_interval_ms
+        if zone.mode in {"ui", "quest"}
+        else config.scan_interval_ms
     )
     return max(0.05, interval_ms / 1000)
 

@@ -118,13 +118,19 @@ def test_area_detection_worker_prefers_supported_learned_areas(monkeypatch) -> N
                 UiDetection((30, 20, 100, 50), "auto_text", 0.99),
             ]
 
-    class UnexpectedOcr:
+    class FakeOcr:
         def __init__(self, *args, **kwargs):
-            raise AssertionError("Local OCR should not run after learned detection succeeds")
+            calls["ocr"] = (args, kwargs)
+
+        def recognize(self, frame):
+            calls["ocr_shape"] = frame.shape
+            return [
+                OcrLine((20, 20, 180, 42), "这是一段任务说明文字", 0.99),
+            ]
 
     monkeypatch.setattr(ui_module, "ScreenCapture", FakeCapture)
     monkeypatch.setattr(ui_module, "RoboflowUiDetector", FakeDetector)
-    monkeypatch.setattr(ui_module, "PaddleOcrEngine", UnexpectedOcr)
+    monkeypatch.setattr(ui_module, "PaddleOcrEngine", FakeOcr)
     region = CaptureRegion(20, 40, 400, 200, 0, 0, 200, 100, 1)
     worker = ui_module.AreaDetectionWorker(
         region,
@@ -145,10 +151,11 @@ def test_area_detection_worker_prefers_supported_learned_areas(monkeypatch) -> N
         12.0,
     )
     assert calls["closed"] is True
+    assert calls["ocr_shape"] == (100, 200, 3)
     assert len(detected) == 1
     assert len(detected[0]) == 1
-    assert detected[0][0].mode == "paragraph"
-    assert detected[0][0].name == "Detected paragraph 1"
+    assert detected[0][0].mode == "quest"
+    assert detected[0][0].name == "Detected quest list 1"
 
 
 def test_area_detection_worker_falls_back_to_local_ocr(monkeypatch) -> None:
@@ -195,6 +202,135 @@ def test_area_detection_worker_falls_back_to_local_ocr(monkeypatch) -> None:
     assert any("trying local OCR" in status for status in statuses)
 
 
+def test_automatic_area_detection_marks_live_areas_temporary(monkeypatch) -> None:
+    class FakeCapture:
+        def __init__(self, _monitor_index: int) -> None:
+            pass
+
+        def grab(self, _region):
+            return __import__("numpy").zeros((120, 240, 3), dtype="uint8")
+
+        def close(self) -> None:
+            pass
+
+    class FakeDetector:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def detect(self, _frame):
+            return [UiDetection((10, 10, 220, 100), "quest_list", 0.95)]
+
+    class FakeOcr:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def recognize(self, _frame):
+            return [OcrLine((20, 20, 200, 44), "时代的浪潮 主线任务", 0.99)]
+
+    monkeypatch.setattr(ui_module, "ScreenCapture", FakeCapture)
+    monkeypatch.setattr(ui_module, "RoboflowUiDetector", FakeDetector)
+    monkeypatch.setattr(ui_module, "PaddleOcrEngine", FakeOcr)
+    region = CaptureRegion(0, 0, 240, 120, 0, 0, 240, 120)
+    worker = ui_module.AutomaticAreaDetectionWorker(
+        region, "ch", 0.55, "fast", "secret", "example/4", 10
+    )
+    detected: list[list[TranslationZone]] = []
+    worker.detected.connect(detected.append)
+    interruption_checks = {"count": 0}
+
+    def interrupted() -> bool:
+        interruption_checks["count"] += 1
+        return interruption_checks["count"] > 1
+
+    monkeypatch.setattr(worker, "isInterruptionRequested", interrupted)
+    monkeypatch.setattr(worker, "_wait_for_next_scan", lambda: None)
+    worker.run()
+    _app().processEvents()
+
+    assert len(detected) == 1
+    assert detected[0][0].mode == "quest"
+    assert detected[0][0].name == "Auto quest list 1"
+    assert detected[0][0].fixed is False
+
+
+def test_live_area_merge_preserves_fixed_and_replaces_old_automatic() -> None:
+    fixed = TranslationZone(
+        CaptureRegion(0, 0, 300, 120, 0, 0, 300, 120),
+        "dialogue",
+        "Fixed dialogue",
+    )
+    old = TranslationZone(
+        CaptureRegion(400, 100, 180, 160, 400, 100, 580, 260),
+        "ui",
+        "Old automatic",
+        fixed=False,
+    )
+    duplicate = TranslationZone(
+        CaptureRegion(20, 10, 220, 90, 20, 10, 240, 100),
+        "dialogue",
+        "Auto dialogue",
+        fixed=False,
+    )
+    quest = TranslationZone(
+        CaptureRegion(500, 200, 220, 180, 500, 200, 720, 380),
+        "quest",
+        "Auto quest list 1",
+        fixed=False,
+    )
+
+    merged = ui_module._merge_fixed_and_automatic_zones(
+        [fixed, old], [duplicate, quest]
+    )
+
+    assert merged == [fixed, quest]
+
+
+def test_live_area_merge_refines_a_fixed_whole_window_auto_area() -> None:
+    whole_window = TranslationZone(
+        CaptureRegion(0, 0, 1280, 720, 0, 0, 1280, 720),
+        "auto",
+        "Game window",
+    )
+    quest = TranslationZone(
+        CaptureRegion(20, 60, 260, 240, 20, 60, 280, 300),
+        "quest",
+        "Auto quest list 1",
+        fixed=False,
+    )
+
+    assert ui_module._merge_fixed_and_automatic_zones(
+        [whole_window], [quest]
+    ) == [whole_window, quest]
+
+
+def test_running_window_applies_live_areas_without_replacing_fixed(
+    monkeypatch,
+) -> None:
+    window = _window(monkeypatch)
+    received: list[list[TranslationZone]] = []
+
+    class FakeWorker:
+        def set_zones(self, zones: list[TranslationZone]) -> None:
+            received.append(zones)
+
+    automatic = TranslationZone(
+        CaptureRegion(500, 200, 220, 180, 500, 200, 720, 380),
+        "quest",
+        "Auto quest list 1",
+        fixed=False,
+    )
+    window.worker = FakeWorker()  # type: ignore[assignment]
+    monkeypatch.setattr(window, "_rebuild_overlays", lambda: None)
+
+    window._automatic_areas_ready([automatic])
+
+    assert window.config.zones[0].fixed is True
+    assert window.config.zones[1] == automatic
+    assert received == [window.config.zones]
+    window.worker = None
+    window.close()
+
+
 def test_settings_keep_scan_intervals_and_grouping_distance() -> None:
     _app()
     config = AppConfig(
@@ -204,6 +340,9 @@ def test_settings_keep_scan_intervals_and_grouping_distance() -> None:
         overlay_background_opacity=61,
         overlay_capture_visible=True,
         ignore_blue_names=True,
+        wait_for_text_settle=True,
+        automatic_ui_detection_enabled=True,
+        automatic_ui_detection_interval_seconds=40,
         roboflow_api_key="saved-key",
         roboflow_model="lord-of-mysteries-ui-detector/4",
     )
@@ -213,6 +352,9 @@ def test_settings_keep_scan_intervals_and_grouping_distance() -> None:
     assert dialog.ui_interval_spin.value() == 800
     assert dialog.grouping_slider.value() == 35
     assert dialog.ignore_blue_names_checkbox.isChecked()
+    assert dialog.wait_for_text_settle_checkbox.isChecked()
+    assert dialog.automatic_ui_detection_checkbox.isChecked()
+    assert dialog.automatic_ui_detection_interval_spin.value() == 40
     assert dialog.capture_visible_checkbox.isChecked()
     assert dialog.roboflow_api_key_edit.text() == "saved-key"
     assert (
@@ -229,6 +371,9 @@ def test_settings_keep_scan_intervals_and_grouping_distance() -> None:
     dialog.ui_interval_spin.setValue(950)
     dialog.grouping_slider.setValue(75)
     dialog.ignore_blue_names_checkbox.setChecked(False)
+    dialog.wait_for_text_settle_checkbox.setChecked(False)
+    dialog.automatic_ui_detection_checkbox.setChecked(False)
+    dialog.automatic_ui_detection_interval_spin.setValue(65)
     dialog.capture_visible_checkbox.setChecked(False)
     dialog.roboflow_api_key_edit.setText("updated-key")
     dialog.roboflow_model_edit.setText("custom-detector/6")
@@ -239,6 +384,9 @@ def test_settings_keep_scan_intervals_and_grouping_distance() -> None:
     assert config.grouping_distance == 75
     assert config.overlay_background_opacity == 61
     assert config.ignore_blue_names is False
+    assert config.wait_for_text_settle is False
+    assert config.automatic_ui_detection_enabled is False
+    assert config.automatic_ui_detection_interval_seconds == 65
     assert config.overlay_capture_visible is False
     assert config.roboflow_api_key == "updated-key"
     assert config.roboflow_model == "custom-detector/6"
@@ -294,6 +442,7 @@ def test_area_table_renames_and_selects_all_modes(monkeypatch) -> None:
     assert [mode_combo.itemData(index) for index in range(mode_combo.count())] == [
         "auto",
         "dialogue",
+        "quest",
         "ui",
         "paragraph",
     ]
@@ -878,13 +1027,13 @@ def test_auto_game_button_uses_selected_window(monkeypatch) -> None:
     window.close()
 
 
-def test_a_crowded_quest_panel_spills_outside_its_area(monkeypatch) -> None:
-    """Translations may leave the area that produced them.
+def test_a_crowded_quest_panel_uses_only_a_small_margin(monkeypatch) -> None:
+    """Translations may leave their area without roaming across the monitor.
 
     The quest panel in Lord of Mysteries is about 230x178. English runs far
     longer than the Chinese it replaces, so while cards were confined to that
     box the only way to fit five of them was to shrink each one until the
-    panel became an unreadable pile. They can now use the screen around it.
+    panel became an unreadable pile. They can use a bounded margin around it.
     """
 
     _app()
@@ -907,15 +1056,25 @@ def test_a_crowded_quest_panel_spills_outside_its_area(monkeypatch) -> None:
     layout = overlay._layout_targets()
     assert len(layout) == 5, "every line must still get a card"
 
-    # The overlay covers the whole monitor, not the 230x178 area.
+    # The overlay is larger than the area, but cannot expand across the monitor.
+    margin = overlay._overflow_margin(window.config.zones[0])
     assert overlay.width() > panel.display_width
     assert overlay.height() > panel.display_height
+    assert overlay.width() <= panel.display_width + 2 * margin
+    assert overlay.height() <= panel.display_height + 2 * margin
 
-    area = QRect(0, 0, panel.display_width, panel.display_height)
-    area.moveTo(panel.display_x, panel.display_y)
+    area = QRect(
+        panel.display_x - overlay.geometry().left(),
+        panel.display_y - overlay.geometry().top(),
+        panel.display_width,
+        panel.display_height,
+    )
     assert any(
         not area.contains(rectangle) for rectangle, _ in layout
     ), "a panel this small cannot hold five English cards without spilling"
+    assert all(
+        overlay.rect().contains(rectangle) for rectangle, _ in layout
+    ), "overflow must stay near its source area"
 
     for index, (rectangle, _) in enumerate(layout):
         for other, _ in layout[index + 1:]:

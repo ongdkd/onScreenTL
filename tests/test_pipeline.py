@@ -154,6 +154,7 @@ def test_worker_guard_sequence_translates_exactly_once_per_revealed_line() -> No
 # --- grouping: text split across a row, and sentences broken by wrapping ---
 
 from onscreentl.models import OcrLine
+from onscreentl.pipeline.filters import without_sparse_paragraph_labels
 from onscreentl.pipeline.grouping import _group_source, group_ocr_lines
 
 
@@ -163,7 +164,7 @@ def _source(lines: list[OcrLine], mode: str) -> str:
     return _group_source(groups[0], mode)
 
 
-def test_a_subtitle_split_across_one_row_is_read_as_one_sentence() -> None:
+def test_dialogue_split_across_one_row_is_read_as_one_sentence() -> None:
     # PaddleOCR reported this subtitle as two boxes on the same row. Grouping
     # only ever merged downwards, so it became two half-sentences and 迷失
     # ("become lost") was cut in half at the row break below it.
@@ -172,9 +173,18 @@ def test_a_subtitle_split_across_one_row_is_read_as_one_sentence() -> None:
         OcrLine((706, 589, 900, 611), "灵们听见声音就会迷", 0.95),
         OcrLine((300, 616, 360, 638), "失……", 0.95),
     ]
-    assert _source(lines, "auto") == (
+    assert _source(lines, "dialogue") == (
         "戴莉：女孩吹着古怪的笛子，像是白骨做的，灵们听见声音就会迷失……"
     )
+
+
+def test_auto_mode_keeps_separate_boxes_on_the_same_row() -> None:
+    lines = [
+        OcrLine((100, 100, 180, 122), "任务", 0.95),
+        OcrLine((230, 100, 360, 122), "角色状态", 0.95),
+    ]
+
+    assert len(group_ocr_lines(lines, "auto", 50)) == 2
 
 
 def test_a_wrapped_paragraph_is_healed_before_translation() -> None:
@@ -237,3 +247,51 @@ def test_menu_mode_keeps_every_line_on_its_own() -> None:
     ]
     # Menu / UI never groups, so nothing is joined or rewrapped.
     assert len(group_ocr_lines(lines, "ui", 50)) == 2
+
+
+def test_quest_mode_groups_each_title_with_its_detail_lines() -> None:
+    lines = [
+        OcrLine((35, 4, 148, 22), "廷根守护者 主线", 0.99),
+        OcrLine((35, 26, 98, 45), "未完待续", 0.99),
+        OcrLine((35, 52, 215, 68), "提示：镜中廷根危机四伏，拯救廷", 0.99),
+        OcrLine((35, 69, 207, 84), "根仍将继续，后续主线将在公测", 0.99),
+        OcrLine((34, 84, 126, 103), "开启，敬请期待。", 0.99),
+        OcrLine((33, 109, 137, 131), "美梦成真（下）", 0.99),
+        OcrLine((34, 134, 214, 153), "从布莱克身上获取更多信息", 0.99),
+        OcrLine((37, 161, 211, 175), "提示：请灵活使用入梦技能。", 0.99),
+    ]
+
+    groups = group_ocr_lines(lines, "quest", 50)
+
+    assert [[line.text for line in group] for group in groups] == [
+        [line.text for line in lines[:5]],
+        [line.text for line in lines[5:]],
+    ]
+    assert _group_source(groups[0], "quest") == (
+        "廷根守护者 主线\n"
+        "- 未完待续\n"
+        "  提示：镜中廷根危机四伏，拯救廷根仍将继续，后续主线将在公测开启，敬请期待。"
+    )
+    assert _group_source(groups[1], "quest") == (
+        "美梦成真（下）\n"
+        "- 从布莱克身上获取更多信息\n"
+        "  提示：请灵活使用入梦技能。"
+    )
+
+
+def test_sparse_paragraph_area_ignores_isolated_npc_nameplates() -> None:
+    lines = [
+        OcrLine((50, 104, 104, 125), "布莱克", 0.99),
+        OcrLine((305, 395, 358, 417), "布莱克", 0.99),
+    ]
+
+    assert without_sparse_paragraph_labels(lines, 415, 520) == []
+
+
+def test_sparse_filter_keeps_real_short_paragraph_rows() -> None:
+    lines = [
+        OcrLine((20, 20, 180, 42), "任务标题", 0.99),
+        OcrLine((20, 47, 180, 69), "继续调查", 0.99),
+    ]
+
+    assert without_sparse_paragraph_labels(lines, 200, 90) == lines

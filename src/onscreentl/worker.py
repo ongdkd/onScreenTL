@@ -18,6 +18,7 @@ from .pipeline.filters import (
     complete_owned_lines,
     without_blue_name_lines,
     without_dialogue_hud_lines,
+    without_sparse_paragraph_labels,
 )
 from .pipeline.frames import LatestFrameBuffer, PendingFrame
 from .pipeline.grouping import (
@@ -106,12 +107,22 @@ class TranslationWorker(QThread):
         )
         self._enabled_zones = [zone.enabled for zone in config.zones]
         self._zone_reset_requests: set[int] = set()
+        self._pending_zones: list[TranslationZone] | None = None
 
     def stop(self) -> None:
         self._stop_event.set()
 
     def scan_now(self) -> None:
         self._scan_event.set()
+
+    def set_zones(self, zones: list[TranslationZone]) -> None:
+        """Replace live zones without reloading OCR or the translator."""
+
+        with self._zone_state_lock:
+            self._pending_zones = list(zones)
+            self._enabled_zones = [zone.enabled for zone in zones]
+            self._zone_reset_requests = set()
+        self.scan_now()
 
     def set_zone_enabled(self, zone_index: int, enabled: bool) -> None:
         with self._zone_state_lock:
@@ -155,6 +166,12 @@ class TranslationWorker(QThread):
             self._zone_reset_requests = set()
         return requests
 
+    def _take_zone_update(self) -> list[TranslationZone] | None:
+        with self._zone_state_lock:
+            zones = self._pending_zones
+            self._pending_zones = None
+        return zones
+
 
     def run(self) -> None:
         if not self.config.zones:
@@ -192,16 +209,24 @@ class TranslationWorker(QThread):
                 max_workers=translation_parallelism(self.config.translator),
                 thread_name_prefix="onscreentl-translate",
             )
-            for monitor_index in {zone.region.monitor_index for zone in self.config.zones}:
-                captures[monitor_index] = ScreenCapture(monitor_index)
-            self.status.emit(f"Watching {len(self.config.zones)} translation area(s)")
-            self._run_pipeline(
-                captures,
-                ocr,
-                translator,
-                ocr_executor,
-                translation_executor,
-            )
+            while not self._stop_event.is_set():
+                for monitor_index in {
+                    zone.region.monitor_index for zone in self.config.zones
+                }:
+                    if monitor_index not in captures:
+                        captures[monitor_index] = ScreenCapture(monitor_index)
+                self.status.emit(
+                    f"Watching {len(self.config.zones)} translation area(s)"
+                )
+                zones_changed = self._run_pipeline(
+                    captures,
+                    ocr,
+                    translator,
+                    ocr_executor,
+                    translation_executor,
+                )
+                if not zones_changed:
+                    break
         except Exception as exc:
             self.failed.emit(f"{type(exc).__name__}: {exc}")
         finally:
@@ -223,7 +248,7 @@ class TranslationWorker(QThread):
         translator: Translator,
         ocr_executor: ThreadPoolExecutor,
         translation_executor: ThreadPoolExecutor,
-    ) -> None:
+    ) -> bool:
         zone_count = len(self.config.zones)
         now = time.monotonic()
         next_scan_at = [now] * zone_count
@@ -257,6 +282,10 @@ class TranslationWorker(QThread):
         }.get(self.config.ocr_profile, 0.10)
 
         while not self._stop_event.is_set():
+            updated_zones = self._take_zone_update()
+            if updated_zones is not None:
+                self.config.zones = updated_zones
+                return True
             now = time.monotonic()
             selected_profile = self._selected_glossary_profile()
             current_profile = getattr(translator, "glossary_profile", "general")
@@ -366,6 +395,12 @@ class TranslationWorker(QThread):
                             int(frame_shape[0]),
                             enabled,
                         )
+                        if zone.mode == "paragraph":
+                            lines = without_sparse_paragraph_labels(
+                                lines,
+                                int(frame_shape[1]),
+                                int(frame_shape[0]),
+                            )
 
                     text_key = ocr_text_key(
                         zone, lines, self.config.grouping_distance
@@ -387,7 +422,10 @@ class TranslationWorker(QThread):
                             last_layout_keys[zone_index] = layout_key
                             self._emit_payload(zone_index, payload)
                         self.status.emit(f"Watching — text unchanged in {zone.name}")
-                    elif not settler.observe(zone_index, text_key, now):
+                    elif (
+                        self.config.wait_for_text_settle
+                        and not settler.observe(zone_index, text_key, now)
+                    ):
                         # The line is still being typed onto the screen. Keep
                         # the previous translation visible and wait for the
                         # text to stop growing, instead of paying for a
@@ -457,11 +495,11 @@ class TranslationWorker(QThread):
                 getattr(translator, "provider", "google")
             )
             reserve_dialogue_slot = max_active_translations > 1 and any(
-                self._zone_enabled(index) and zone.mode != "ui"
+                self._zone_enabled(index) and zone.mode not in {"ui", "quest"}
                 for index, zone in enumerate(self.config.zones)
             )
             active_ui_jobs = sum(
-                self.config.zones[index].mode == "ui"
+                self.config.zones[index].mode in {"ui", "quest"}
                 for index in active_translations
             )
             candidates = sorted(
@@ -477,7 +515,7 @@ class TranslationWorker(QThread):
                 zone = self.config.zones[zone_index]
                 if (
                     reserve_dialogue_slot
-                    and zone.mode == "ui"
+                    and zone.mode in {"ui", "quest"}
                     and active_ui_jobs >= max_active_translations - 1
                 ):
                     continue
@@ -493,7 +531,7 @@ class TranslationWorker(QThread):
                         self._translate_lines, zone, lines, translator
                     ),
                 )
-                if zone.mode == "ui":
+                if zone.mode in {"ui", "quest"}:
                     active_ui_jobs += 1
 
             if ocr_future is None and time.monotonic() >= next_ocr_submit_at:
@@ -518,6 +556,7 @@ class TranslationWorker(QThread):
                 else 0.05
             )
             self._stop_event.wait(max(0.005, min(0.05, until_next_scan)))
+        return False
 
     def _translate_lines(
         self,

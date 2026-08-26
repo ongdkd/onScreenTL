@@ -22,7 +22,7 @@ def ocr_text_key(
     grouping_distance: int = 50,
 ) -> tuple[str, ...]:
     texts = tuple(_normalize_text(line.text) for line in lines if line.text.strip())
-    if zone.mode in {"auto", "paragraph"}:
+    if zone.mode in {"auto", "paragraph", "quest"}:
         return tuple(
             _normalize_text("\n".join(line.text for line in group))
             for group in group_ocr_lines(lines, zone.mode, grouping_distance)

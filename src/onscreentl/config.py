@@ -32,10 +32,13 @@ class AppConfig:
     deepl_api_key: str = ""
     roboflow_api_key: str = ""
     roboflow_model: str = "lord-of-mysteries-ui-detector/4"
+    automatic_ui_detection_enabled: bool = False
+    automatic_ui_detection_interval_seconds: int = 20
     scan_interval_ms: int = 350
     ui_scan_interval_ms: int = 700
     grouping_distance: int = 50
     ignore_blue_names: bool = False
+    wait_for_text_settle: bool = False
     change_threshold: float = 3.5
     min_confidence: float = 0.55
     zones: list[TranslationZone] = field(default_factory=list)
@@ -65,7 +68,9 @@ class AppConfig:
         if config.glossary_profile not in {"auto", "general", "lotm"}:
             config.glossary_profile = "general"
         config.display_mode = str(data.get("display_mode", config.display_mode))
-        if config.display_mode not in {"auto", "dialogue", "ui", "paragraph"}:
+        if config.display_mode not in {
+            "auto", "dialogue", "ui", "paragraph", "quest"
+        }:
             config.display_mode = "auto"
         config.ocr_profile = str(data.get("ocr_profile", config.ocr_profile))
         if config.ocr_profile not in OCR_PROFILES:
@@ -100,6 +105,15 @@ class AppConfig:
         )
         config.ignore_blue_names = _bounded_bool(
             data.get("ignore_blue_names"), False
+        )
+        config.automatic_ui_detection_enabled = _bounded_bool(
+            data.get("automatic_ui_detection_enabled"), False
+        )
+        config.automatic_ui_detection_interval_seconds = _bounded_int(
+            data.get("automatic_ui_detection_interval_seconds"), 10, 300, 20
+        )
+        config.wait_for_text_settle = _bounded_bool(
+            data.get("wait_for_text_settle"), False
         )
         config.change_threshold = _bounded_float(data.get("change_threshold"), 0.1, 50.0, 3.5)
         config.min_confidence = _bounded_float(data.get("min_confidence"), 0.0, 1.0, 0.55)
@@ -148,6 +162,14 @@ class AppConfig:
         config_path = path or app_data_dir() / "config.json"
         config_path.parent.mkdir(parents=True, exist_ok=True)
         data = asdict(self)
+        # Learned live areas are temporary observations, not part of a preset.
+        # Persist only the user's fixed areas so an old detection cannot return
+        # on the next launch before Roboflow has inspected the current screen.
+        data["zones"] = [zone.to_dict() for zone in self.zones if zone.fixed]
+        data["area_presets"] = {
+            name: [zone.to_dict() for zone in zones if zone.fixed]
+            for name, zones in self.area_presets.items()
+        }
         config_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
 
     def preset_names(self) -> list[str]:
@@ -231,7 +253,9 @@ class AppConfig:
     def _sync_active_preset(self) -> None:
         self._ensure_presets()
         self._ensure_preset_profiles()
-        self.area_presets[self.active_preset] = list(self.zones)
+        self.area_presets[self.active_preset] = [
+            zone for zone in self.zones if zone.fixed
+        ]
         self.preset_ocr_profiles[self.active_preset] = (
             self.ocr_profile if self.ocr_profile in OCR_PROFILES else "fast"
         )
