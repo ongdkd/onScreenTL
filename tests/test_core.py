@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import json
 import threading
 import time
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -56,6 +58,20 @@ def test_capture_region_round_trip() -> None:
     assert region.capture_tuple == (20, 40, 620, 240)
 
 
+def test_translation_zone_id_is_generated_and_persisted() -> None:
+    zone = TranslationZone(
+        CaptureRegion(10, 20, 300, 100, 10, 20, 310, 120),
+        "dialogue",
+        "Dialogue",
+    )
+
+    loaded = TranslationZone.from_dict(zone.to_dict())
+
+    assert zone.zone_id
+    assert loaded is not None
+    assert loaded.zone_id == zone.zone_id
+
+
 def test_training_screenshot_uses_safe_profile_folder_and_lossless_png(
     tmp_path: Path,
 ) -> None:
@@ -105,6 +121,9 @@ def test_config_round_trip(tmp_path: Path) -> None:
         overlay_capture_visible=True,
         ignore_blue_names=True,
         wait_for_text_settle=True,
+        dialogue_source="ocr",
+        voice_model="small",
+        voice_caption_hold_seconds=6.5,
         auto_game_enabled=True,
         auto_game_executable=r"C:\Games\Example\game.exe",
         auto_game_title="Example Game",
@@ -127,11 +146,34 @@ def test_config_round_trip(tmp_path: Path) -> None:
     assert loaded.overlay_capture_visible is True
     assert loaded.ignore_blue_names is True
     assert loaded.wait_for_text_settle is True
+    assert loaded.dialogue_source == "ocr"
+    assert loaded.voice_model == "small"
+    assert loaded.voice_caption_hold_seconds == 6.5
     assert loaded.auto_game_enabled is True
     assert loaded.auto_game_executable == r"C:\Games\Example\game.exe"
     assert loaded.auto_game_title == "Example Game"
     assert loaded.zones == config.zones
     assert loaded.zones[0].enabled is False
+
+
+def test_legacy_voice_setting_migrates_to_dialogue_source(tmp_path: Path) -> None:
+    path = tmp_path / "legacy-config.json"
+
+    path.write_text(
+        json.dumps({"voice_dialogue_enabled": False}),
+        encoding="utf-8",
+    )
+    assert AppConfig.load(path).dialogue_source == "ocr"
+
+    path.write_text(
+        json.dumps({"voice_dialogue_enabled": True}),
+        encoding="utf-8",
+    )
+    assert AppConfig.load(path).dialogue_source == "whisper"
+
+    migrated = AppConfig.load(path)
+    migrated.save(path)
+    assert "voice_dialogue_enabled" not in json.loads(path.read_text(encoding="utf-8"))
 
 
 def test_temporary_detected_zones_are_not_saved_in_a_preset(tmp_path: Path) -> None:
@@ -171,7 +213,10 @@ def test_translation_worker_accepts_live_zone_replacement() -> None:
     worker.set_zones([original, detected])
 
     assert worker._take_zone_update() == [original, detected]
-    assert worker._enabled_zones == [True, True]
+    assert worker._enabled_zones == {
+        original.zone_id: True,
+        detected.zone_id: True,
+    }
 
 
 def test_saved_game_window_prefers_executable_then_title() -> None:
@@ -810,6 +855,67 @@ def test_pipeline_does_not_retranslate_unchanged_ocr_text() -> None:
     assert not pipeline.is_alive()
     assert ocr.calls >= 2
     assert translator.calls == 1
+
+
+def test_pipeline_starts_dialogue_source_when_live_zone_becomes_dialogue() -> None:
+    region = CaptureRegion(0, 0, 100, 80, 0, 0, 100, 80)
+    original = TranslationZone(region, "ui", "Menu")
+    worker = TranslationWorker(AppConfig(zones=[original]))
+    started = threading.Event()
+    stopped = threading.Event()
+
+    class Capture:
+        def grab(self, _region: tuple[int, int, int, int]) -> np.ndarray:
+            return np.zeros((20, 30, 3), dtype=np.uint8)
+
+    class Ocr:
+        def recognize(self, _frame: np.ndarray) -> list[OcrLine]:
+            return []
+
+    class TranslatorStub:
+        glossary_profile = "general"
+
+        def translate(self, text: str) -> str:
+            return text
+
+    class Source:
+        def start(self) -> None:
+            started.set()
+
+        def poll(self, _now: float) -> None:
+            return None
+
+        def stop(self) -> None:
+            stopped.set()
+
+    with (
+        ThreadPoolExecutor(max_workers=1) as ocr_executor,
+        ThreadPoolExecutor(max_workers=1) as translation_executor,
+        ThreadPoolExecutor(max_workers=1) as voice_executor,
+    ):
+        pipeline = threading.Thread(
+            target=worker._run_pipeline,
+            args=(
+                {0: Capture()},
+                Ocr(),
+                TranslatorStub(),
+                ocr_executor,
+                translation_executor,
+                Source(),
+                voice_executor,
+            ),
+        )
+        pipeline.start()
+        try:
+            worker.set_zones([replace(original, mode="dialogue")])
+            assert started.wait(2)
+            worker.set_zones([original])
+            assert stopped.wait(2)
+        finally:
+            worker.stop()
+            pipeline.join(2)
+
+    assert not pipeline.is_alive()
 
 
 def test_cjk_detection() -> None:

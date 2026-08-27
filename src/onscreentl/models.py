@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 from typing import Any
+from uuid import uuid4
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,6 +73,11 @@ class TranslationZone:
     name: str = "Translation area"
     enabled: bool = True
     fixed: bool = True
+    zone_id: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.zone_id.strip():
+            object.__setattr__(self, "zone_id", uuid4().hex)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -80,6 +86,7 @@ class TranslationZone:
             "name": self.name,
             "enabled": self.enabled,
             "fixed": self.fixed,
+            "zone_id": self.zone_id,
         }
 
     @classmethod
@@ -102,4 +109,5 @@ class TranslationZone:
             str(value.get("name", "Translation area")),
             enabled,
             fixed,
+            str(value.get("zone_id", "")).strip(),
         )

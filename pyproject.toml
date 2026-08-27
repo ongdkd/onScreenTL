@@ -13,6 +13,10 @@ dependencies = [
     "dxcam>=0.3,<0.4",
     "numpy>=1.26,<3",
     "paddleocr>=3.5,<4",
+    "pillow>=10,<13",
+    "faster-whisper>=1.1,<2",
+    "PyAudioWPatch>=0.2.12.8,<0.3",
+    "webrtcvad-wheels>=2.0.14,<3",
 ]
 
 [project.scripts]

@@ -19,6 +19,17 @@ STYLE = """
 QWidget { color: #e5e7eb; font-family: "Segoe UI"; font-size: 10pt; }
 QMainWindow, QWidget#centralwidget { background: #0b1020; }
 QDialog { background: #0b1020; }
+QScrollArea#contentScroll, QScrollArea#settingsScroll, QWidget#scrollContent {
+    background: transparent; border: 0;
+}
+QScrollBar:vertical {
+    width: 10px; margin: 0; background: #0b1020; border: 0;
+}
+QScrollBar::handle:vertical {
+    min-height: 28px; background: #334155; border-radius: 5px;
+}
+QScrollBar::handle:vertical:hover { background: #475569; }
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
 QLabel#title { font-size: 25pt; font-weight: 700; color: #f8fafc; }
 QLabel#dialogTitle { font-size: 18pt; font-weight: 700; color: #f8fafc; }
 QLabel#muted { color: #94a3b8; }
@@ -40,6 +51,19 @@ QHeaderView::section {
     padding: 7px 9px; font-size: 9pt; font-weight: 600;
 }
 QFrame#liveControl { background: #0c1425; border: 1px solid #26334f; border-radius: 8px; }
+QFrame#utilityPanel { background: #0c1425; border: 1px solid #26334f; border-radius: 8px; }
+QTabWidget::pane { border: 0; background: transparent; top: -1px; }
+QTabBar::tab {
+    background: #11182a; color: #94a3b8; border: 1px solid #26334f;
+    padding: 9px 16px; margin-right: 4px; border-top-left-radius: 7px;
+    border-top-right-radius: 7px;
+}
+QTabBar::tab:selected { background: #173b78; color: #f8fafc; border-color: #3b82f6; }
+QTabBar::tab:hover:!selected { background: #1e293b; color: #dbeafe; }
+QLabel#status {
+    color: #bfdbfe; background: #0c1425; border: 1px solid #26334f;
+    border-radius: 8px; padding: 8px 11px;
+}
 QSlider::groove:horizontal { height: 5px; border-radius: 2px; background: #26334f; }
 QSlider::sub-page:horizontal { border-radius: 2px; background: #3b82f6; }
 QSlider::handle:horizontal {
@@ -54,6 +78,8 @@ QPushButton:hover { background: #334155; }
 QPushButton:disabled { color: #64748b; background: #172033; border-color: #243047; }
 QPushButton#primary { background: #2563eb; border-color: #3b82f6; color: white; font-weight: 600; }
 QPushButton#primary:hover { background: #1d4ed8; }
+QPushButton#danger { background: #7f1d1d; border-color: #b91c1c; color: white; font-weight: 600; }
+QPushButton#danger:hover { background: #991b1b; }
 QComboBox#modeChoice {
     background: #17243a; border-color: #3b82f6; color: #bfdbfe;
     padding: 5px 8px; font-size: 9pt; font-weight: 600;

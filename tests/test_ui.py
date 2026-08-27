@@ -13,6 +13,7 @@ from onscreentl.game_detection import GameWindow
 from onscreentl.models import CaptureRegion, OcrLine, OverlayLine, TranslationZone
 from onscreentl.ui_detection import UiDetection, UiDetectionError
 from onscreentl.ui import MainWindow, SettingsDialog
+import onscreentl.detection_workers as detection_workers_module
 import onscreentl.ui as ui_module
 
 
@@ -52,8 +53,8 @@ def test_training_capture_worker_saves_the_clean_captured_frame(
         captured["output_directory"] = output_directory
         return tmp_path / "shot.png"
 
-    monkeypatch.setattr(ui_module, "ScreenCapture", FakeCapture)
-    monkeypatch.setattr(ui_module, "save_training_screenshot", save)
+    monkeypatch.setattr(detection_workers_module, "ScreenCapture", FakeCapture)
+    monkeypatch.setattr(detection_workers_module, "save_training_screenshot", save)
     region = CaptureRegion(10, 20, 360, 120, 10, 20, 370, 140, 0)
     worker = ui_module.TrainingCaptureWorker(region, "lotm", tmp_path)
     saved: list[str] = []
@@ -128,9 +129,9 @@ def test_area_detection_worker_prefers_supported_learned_areas(monkeypatch) -> N
                 OcrLine((20, 20, 180, 42), "这是一段任务说明文字", 0.99),
             ]
 
-    monkeypatch.setattr(ui_module, "ScreenCapture", FakeCapture)
-    monkeypatch.setattr(ui_module, "RoboflowUiDetector", FakeDetector)
-    monkeypatch.setattr(ui_module, "PaddleOcrEngine", FakeOcr)
+    monkeypatch.setattr(detection_workers_module, "ScreenCapture", FakeCapture)
+    monkeypatch.setattr(detection_workers_module, "RoboflowUiDetector", FakeDetector)
+    monkeypatch.setattr(detection_workers_module, "PaddleOcrEngine", FakeOcr)
     region = CaptureRegion(20, 40, 400, 200, 0, 0, 200, 100, 1)
     worker = ui_module.AreaDetectionWorker(
         region,
@@ -183,9 +184,9 @@ def test_area_detection_worker_falls_back_to_local_ocr(monkeypatch) -> None:
         def recognize(self, _frame):
             return [OcrLine((20, 65, 180, 90), "这是一句完整的对话。", 0.99)]
 
-    monkeypatch.setattr(ui_module, "ScreenCapture", FakeCapture)
-    monkeypatch.setattr(ui_module, "RoboflowUiDetector", FailingDetector)
-    monkeypatch.setattr(ui_module, "PaddleOcrEngine", FakeOcr)
+    monkeypatch.setattr(detection_workers_module, "ScreenCapture", FakeCapture)
+    monkeypatch.setattr(detection_workers_module, "RoboflowUiDetector", FailingDetector)
+    monkeypatch.setattr(detection_workers_module, "PaddleOcrEngine", FakeOcr)
     region = CaptureRegion(0, 0, 200, 100, 0, 0, 200, 100)
     worker = ui_module.AreaDetectionWorker(
         region, "ch", 0.55, "fast", "secret", "example/4"
@@ -227,9 +228,9 @@ def test_automatic_area_detection_marks_live_areas_temporary(monkeypatch) -> Non
         def recognize(self, _frame):
             return [OcrLine((20, 20, 200, 44), "时代的浪潮 主线任务", 0.99)]
 
-    monkeypatch.setattr(ui_module, "ScreenCapture", FakeCapture)
-    monkeypatch.setattr(ui_module, "RoboflowUiDetector", FakeDetector)
-    monkeypatch.setattr(ui_module, "PaddleOcrEngine", FakeOcr)
+    monkeypatch.setattr(detection_workers_module, "ScreenCapture", FakeCapture)
+    monkeypatch.setattr(detection_workers_module, "RoboflowUiDetector", FakeDetector)
+    monkeypatch.setattr(detection_workers_module, "PaddleOcrEngine", FakeOcr)
     region = CaptureRegion(0, 0, 240, 120, 0, 0, 240, 120)
     worker = ui_module.AutomaticAreaDetectionWorker(
         region, "ch", 0.55, "fast", "secret", "example/4", 10
@@ -283,6 +284,27 @@ def test_live_area_merge_preserves_fixed_and_replaces_old_automatic() -> None:
     )
 
     assert merged == [fixed, quest]
+
+
+def test_live_area_merge_preserves_matching_automatic_zone_id() -> None:
+    old = TranslationZone(
+        CaptureRegion(400, 100, 180, 160, 400, 100, 580, 260),
+        "ui",
+        "Old automatic",
+        fixed=False,
+    )
+    refreshed = TranslationZone(
+        CaptureRegion(410, 105, 180, 160, 410, 105, 590, 265),
+        "ui",
+        "Detected UI 1",
+        fixed=False,
+    )
+
+    merged = ui_module._merge_fixed_and_automatic_zones([old], [refreshed])
+
+    assert len(merged) == 1
+    assert merged[0].zone_id == old.zone_id
+    assert merged[0].region == refreshed.region
 
 
 def test_live_area_merge_refines_a_fixed_whole_window_auto_area() -> None:
@@ -341,6 +363,8 @@ def test_settings_keep_scan_intervals_and_grouping_distance() -> None:
         overlay_capture_visible=True,
         ignore_blue_names=True,
         wait_for_text_settle=True,
+        dialogue_source="whisper",
+        voice_model="small",
         automatic_ui_detection_enabled=True,
         automatic_ui_detection_interval_seconds=40,
         roboflow_api_key="saved-key",
@@ -353,6 +377,13 @@ def test_settings_keep_scan_intervals_and_grouping_distance() -> None:
     assert dialog.grouping_slider.value() == 35
     assert dialog.ignore_blue_names_checkbox.isChecked()
     assert dialog.wait_for_text_settle_checkbox.isChecked()
+    assert dialog.dialogue_source_combo.currentData() == "whisper"
+    assert dialog.voice_model_combo.currentData() == "small"
+    assert dialog.voice_model_combo.isEnabled()
+    assert [
+        dialog.settings_tabs.tabText(index)
+        for index in range(dialog.settings_tabs.count())
+    ] == ["Translation", "Dialogue", "Detection", "Display"]
     assert dialog.automatic_ui_detection_checkbox.isChecked()
     assert dialog.automatic_ui_detection_interval_spin.value() == 40
     assert dialog.capture_visible_checkbox.isChecked()
@@ -372,6 +403,12 @@ def test_settings_keep_scan_intervals_and_grouping_distance() -> None:
     dialog.grouping_slider.setValue(75)
     dialog.ignore_blue_names_checkbox.setChecked(False)
     dialog.wait_for_text_settle_checkbox.setChecked(False)
+    dialog.voice_model_combo.setCurrentIndex(
+        dialog.voice_model_combo.findData("tiny")
+    )
+    dialog.dialogue_source_combo.setCurrentIndex(
+        dialog.dialogue_source_combo.findData("ocr")
+    )
     dialog.automatic_ui_detection_checkbox.setChecked(False)
     dialog.automatic_ui_detection_interval_spin.setValue(65)
     dialog.capture_visible_checkbox.setChecked(False)
@@ -385,6 +422,8 @@ def test_settings_keep_scan_intervals_and_grouping_distance() -> None:
     assert config.overlay_background_opacity == 61
     assert config.ignore_blue_names is False
     assert config.wait_for_text_settle is False
+    assert config.dialogue_source == "ocr"
+    assert config.voice_model == "tiny"
     assert config.automatic_ui_detection_enabled is False
     assert config.automatic_ui_detection_interval_seconds == 65
     assert config.overlay_capture_visible is False
@@ -469,6 +508,101 @@ def test_stopped_mode_shows_persistent_area_editor(monkeypatch) -> None:
     assert not hasattr(window, "replace_button")
     assert not hasattr(window, "preview_button")
     window.close()
+
+
+def test_secondary_buttons_are_collapsed_into_compact_drawers(monkeypatch) -> None:
+    window = _window(monkeypatch)
+    window.show()
+    _app().processEvents()
+
+    assert not window.tools_panel.isVisible()
+    assert not window.area_tools_panel.isVisible()
+    assert not window.preset_tools_panel.isVisible()
+    assert window.start_button.isVisible()
+    assert not window.stop_button.isVisible()
+
+    window.tools_toggle_button.setChecked(True)
+    _app().processEvents()
+
+    assert window.tools_panel.isVisible()
+    assert window.tools_toggle_button.text() == "Tools ▴"
+    assert window.live_monitor_button.text() == "Live monitor"
+    window.close()
+
+
+def test_live_monitor_tracks_voice_and_ocr_without_adjacent_duplicates(
+    monkeypatch,
+) -> None:
+    window = _window(monkeypatch)
+    window.show_live_caption_monitor()
+    dialog = window._live_caption_dialog
+    assert dialog is not None
+
+    voice_lines = [OverlayLine((0, 60, 360, 120), "Good evening.", "voice")]
+    window._show_translation(0, voice_lines, "晚上好。", "Good evening.")
+    window._show_translation(0, voice_lines, "晚上好。", "Good evening.")
+    window._show_translation(
+        0,
+        [OverlayLine((0, 0, 360, 60), "Open the store")],
+        "打开商店",
+        "Open the store",
+    )
+    window._show_translation(
+        0,
+        [OverlayLine((0, 60, 360, 120), "Welcome back.", "windows-caption")],
+        "欢迎回来。",
+        "Welcome back.",
+    )
+
+    history = dialog.caption_view.toPlainText()
+    assert dialog.entry_count == 3
+    assert "Dialogue box · Voice" in history
+    assert "Source: 晚上好。" in history
+    assert "English: Good evening." in history
+    assert "Dialogue box · OCR" in history
+    assert "English: Open the store" in history
+    assert "Dialogue box · Windows captions" in history
+    assert "English: Welcome back." in history
+
+    dialog.clear_button.click()
+    assert dialog.entry_count == 0
+    assert dialog.caption_view.toPlainText() == ""
+    window.close()
+
+
+def test_expanded_tools_scroll_without_clipping_the_area_controls(monkeypatch) -> None:
+    window = _window(monkeypatch)
+    window.resize(780, 560)
+    window.show()
+    window.tools_toggle_button.setChecked(True)
+    _app().processEvents()
+
+    viewport = window.content_scroll.viewport()
+    content = window.content_scroll.widget()
+    assert content is not None
+    assert content.width() == viewport.width()
+    assert window.content_scroll.verticalScrollBar().maximum() > 0
+    assert (
+        window.opacity_control.geometry().bottom()
+        <= window.zone_card.contentsRect().bottom()
+    )
+    assert window.content_scroll.geometry().bottom() < window.start_button.geometry().top()
+    window.close()
+
+
+def test_settings_scroll_at_small_window_size() -> None:
+    dialog = SettingsDialog(AppConfig())
+    dialog.resize(600, 500)
+    dialog.show()
+    _app().processEvents()
+
+    viewport = dialog.settings_scroll.viewport()
+    content = dialog.settings_scroll.widget()
+    assert content is not None
+    assert content.width() == viewport.width()
+    assert dialog.settings_scroll.verticalScrollBar().maximum() > 0
+    assert dialog.settings_buttons.isVisible()
+    dialog.close()
 
 
 def test_detected_areas_replace_current_preset_after_confirmation(monkeypatch) -> None:

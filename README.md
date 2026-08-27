@@ -1,6 +1,6 @@
 # OnScreenTL
 
-OnScreenTL is a Windows desktop prototype for translating Japanese or Chinese game text into English or Thai. It captures only the area you select, runs OCR when that area changes, caches repeated translations, and draws a click-through translated overlay over the game.
+OnScreenTL is a Windows desktop prototype for translating Japanese or Chinese games into English or Thai. It combines change-aware screen OCR with direct Windows system-audio transcription for spoken dialogue, caches repeated translations, and draws a click-through translated overlay over the game.
 
 ## Install
 
@@ -10,22 +10,29 @@ Requirements: Windows 10/11 and an internet connection for installation and tran
 2. Wait for the OCR packages to install. They are large, so the first installation takes several minutes.
 3. Double-click `Start-OnScreenTL.bat`.
 
-The first time each OCR language is used, PaddleOCR downloads its recognition models. Later starts reuse those models.
+The first time each OCR language is used, PaddleOCR downloads its recognition models. Direct WASAPI dialogue capture downloads its selected Whisper model on first use. Later starts reuse the downloaded models.
 
 ## Use
 
 1. Choose the game language, then choose English or Thai as the translated language.
 2. Click **+ Add area** above the area table, then drag around the part of the game to watch.
    A selector appears on every connected display; drag within the monitor containing the game text.
-   Alternatively, click **Use game window**, choose a running game, and OnScreenTL will automatically use the full game window each time translation starts. Borderless-windowed mode is recommended.
-   To create focused zones automatically, show the desired game screen and click **Detect areas**. OnScreenTL hides briefly, captures once, and uses local OCR to create up to eight editable suggestions. Existing areas are not replaced without confirmation.
+   Open **Find areas** for the optional automatic tools. **Use game window** selects a running game and uses its whole window each time translation starts. **Detect areas** hides OnScreenTL briefly, captures once, and uses learned detection or local OCR to create editable suggestions. Borderless-windowed mode is recommended.
 3. While translation is stopped, every area remains visible as a dashed editor. Drag inside it to move it, drag its border or corners to resize it, then use **Save**, **Undo**, or **Remove** directly on the area.
 4. Give each area a name and choose **Auto**, **Dialogue**, **Quest list**, **Menu / UI**, or **Paragraph / Chat**. Auto is recommended for most screens. Quest list creates one card for each quest title together with its objective and detail lines.
-5. Open **Settings** to choose OCR quality for the active preset, translator, API keys, Roboflow model, scan intervals, grouping distance, and optional typewriter-text waiting. Keep OCR quality on **Fast** for live gameplay; each preset remembers its own quality. To let Roboflow refresh temporary game UI areas while translation is running, enable **Refresh temporary UI areas while translating** and choose the refresh interval. Each refresh uses Roboflow inference credits.
+5. Open **Settings** and use the Translation, Dialogue, Detection, and Display tabs. Keep OCR quality on **Fast** for live gameplay; each preset remembers its own quality. **Direct WASAPI + Whisper** is the recommended dialogue source. Roboflow detection is optional and uses inference credits when automatic refresh is enabled.
 6. Choose a **Game glossary**. **General** uses only your shared terms, **Lord of Mysteries (LOTM)** adds the bundled English/Thai lore terms, and **Auto-detect game** watches the foreground window title and process name. Manual selection is recommended if the game exposes a generic window name.
-7. Click **Start**. The dashed editors disappear and become click-through translation overlays; stopping restores the editors.
+7. Click **Start translating**. The dashed editors disappear and become click-through translation overlays; stopping restores the editors.
 
-Click **Latest** while translation is running to edit the complete translated sentence. **Apply correction** updates the current overlay immediately and saves the exact sentence for the active game profile. Select or type a source term and preferred translation, then choose **Save glossary term** to override or add a reusable term in that profile. LOTM includes characters, core lore, pathways, Tarot honorifics, and common Sequence names for English and Thai; user-saved entries override bundled entries.
+The main window starts in a compact state. Open **Manage** only when creating, renaming, or deleting a preset. Open **Tools → Live monitor** to follow incoming Windows, Voice, and OCR captions, their source text, and their translations in a bounded, clearable history. The monitor also shows whether the selected dialogue source is connected. Tools contains the latest-translation editor, copied screenshots, OBS output, and detector-training screenshots. Expanded panels and long area lists scroll inside the center of the window, while Start/Stop and status remain visible.
+
+### Spoken dialogue
+
+For the recommended setup, choose **Settings → Dialogue → Direct WASAPI + Whisper**. OnScreenTL records the default Windows playback device through its loopback endpoint, recognizes Chinese or Japanese speech locally, translates completed phrases, and displays them in the preferred enabled **Dialogue** area. No Windows caption panel needs to be open. Game-area OCR continues in parallel as the fallback for silent dialogue or speech that is not recognized.
+
+**Windows Live Captions** remains available as an alternative source, but its caption panel must be open and visible (`Win+Ctrl+L`). **Screen OCR only** disables audio-derived dialogue. Quest, Menu / UI, Auto, and Paragraph / Chat areas remain OCR-driven. System-audio sources can also hear unrelated videos or voice chat, so close or mute them while playing.
+
+Open **Tools → Latest** while translation is running to edit the complete translated sentence. **Apply correction** updates the current overlay immediately and saves the exact sentence for the active game profile. Select or type a source term and preferred translation, then choose **Save glossary term** to override or add a reusable term in that profile. LOTM includes characters, core lore, pathways, Tarot honorifics, and common Sequence names for English and Thai; user-saved entries override bundled entries.
 
 Click **Copy screen** to copy the selected game monitor with the current translations composited into the image. Paste it directly into chat or an image editor. By default, the live overlay is excluded from normal Windows capture so OCR receives the original game text instead of repeatedly reading its own translation.
 
@@ -56,7 +63,7 @@ OnScreenTL reads screen pixels only. It does not inject code, read game memory, 
 OnScreenTL can watch multiple areas at once. Auto groups nearby text naturally, Dialogue combines an area into one box, Quest list groups each quest title with its detail lines, Menu / UI keeps labels separate, and Paragraph / Chat creates one box per visual text block. Grouping distance controls how readily Auto, Quest list, and Paragraph / Chat combine nearby lines.
 Each area is scheduled independently. Dialogue areas use the faster dialogue interval, while mostly static menu areas use the menu interval. If processing falls behind, OnScreenTL keeps only the newest waiting screenshot for each area. Translation starts immediately by default; enable **Wait for typewriter dialogue to finish** only for games that reveal sentences one character at a time.
 
-Use area presets to keep separate layouts for screens such as Main Menu UI, Store UI, and Skill Info UI. Switching presets, adding an area, or changing its mode while translation is running briefly restarts the processing worker and then resumes automatically.
+Use area presets to keep separate layouts for screens such as Main Menu UI, Store UI, and Skill Info UI. Every area has a stable identity, so automatic Roboflow updates can add, move, or remove temporary areas while translation continues without attaching OCR or translation state to the wrong area.
 
 ## Development
 

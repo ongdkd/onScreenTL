@@ -10,6 +10,8 @@ from .models import CaptureRegion, TranslationZone
 
 
 OCR_PROFILES = {"fast", "balanced", "accurate"}
+VOICE_MODELS = {"tiny", "base", "small"}
+DIALOGUE_SOURCES = {"windows", "whisper", "ocr"}
 
 
 def app_data_dir() -> Path:
@@ -39,6 +41,9 @@ class AppConfig:
     grouping_distance: int = 50
     ignore_blue_names: bool = False
     wait_for_text_settle: bool = False
+    dialogue_source: str = "whisper"
+    voice_model: str = "base"
+    voice_caption_hold_seconds: float = 5.0
     change_threshold: float = 3.5
     min_confidence: float = 0.55
     zones: list[TranslationZone] = field(default_factory=list)
@@ -114,6 +119,22 @@ class AppConfig:
         )
         config.wait_for_text_settle = _bounded_bool(
             data.get("wait_for_text_settle"), False
+        )
+        # One-save migration: old configs may only contain the boolean flag.
+        # It is deliberately not part of AppConfig, so save() removes it after
+        # dialogue_source has been written once.
+        legacy_voice_enabled = _bounded_bool(data.get("voice_dialogue_enabled"), True)
+        requested_dialogue_source = str(data.get("dialogue_source", ""))
+        config.dialogue_source = (
+            requested_dialogue_source
+            if requested_dialogue_source in DIALOGUE_SOURCES
+            else ("whisper" if legacy_voice_enabled else "ocr")
+        )
+        config.voice_model = str(data.get("voice_model", config.voice_model))
+        if config.voice_model not in VOICE_MODELS:
+            config.voice_model = "base"
+        config.voice_caption_hold_seconds = _bounded_float(
+            data.get("voice_caption_hold_seconds"), 2.0, 10.0, 5.0
         )
         config.change_threshold = _bounded_float(data.get("change_threshold"), 0.1, 50.0, 3.5)
         config.min_confidence = _bounded_float(data.get("min_confidence"), 0.0, 1.0, 0.55)

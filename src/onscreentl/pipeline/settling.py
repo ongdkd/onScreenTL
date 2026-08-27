@@ -52,16 +52,16 @@ class TextSettler:
     """Decide whether newly read text should be translated yet."""
 
     max_hold_seconds: float = 1.5
-    _zones: dict[int, _ZoneState] = field(default_factory=dict)
+    _zones: dict[str | int, _ZoneState] = field(default_factory=dict)
 
-    def observe(self, zone_index: int, key: TextKey, now: float) -> bool:
+    def observe(self, zone_id: str | int, key: TextKey, now: float) -> bool:
         """Return ``True`` when ``key`` should be translated now.
 
         ``False`` means the text is still growing; the caller should keep the
         previous translation on screen and wait for the next OCR pass.
         """
 
-        state = self._zones.setdefault(zone_index, _ZoneState())
+        state = self._zones.setdefault(zone_id, _ZoneState())
 
         if not key:
             state.pending = None
@@ -86,20 +86,20 @@ class TextSettler:
 
         return self._start(state, key, now)
 
-    def reset(self, zone_index: int) -> None:
+    def reset(self, zone_id: str | int) -> None:
         """Forget pending text for a zone, keeping what the zone has learned."""
 
-        state = self._zones.get(zone_index)
+        state = self._zones.get(zone_id)
         if state is None:
             return
         state.pending = None
         state.pending_since = 0.0
         state.translated = None
 
-    def is_progressive(self, zone_index: int) -> bool:
+    def is_progressive(self, zone_id: str | int) -> bool:
         """Whether this zone has been seen revealing text progressively."""
 
-        state = self._zones.get(zone_index)
+        state = self._zones.get(zone_id)
         return bool(state and state.progressive)
 
     def _start(self, state: _ZoneState, key: TextKey, now: float) -> bool:
